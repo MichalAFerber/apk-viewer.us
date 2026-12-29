@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { checkPageView } from "./page-view.mjs";
 import { fingerprint, person } from "./der.mjs";
-import { app, el, manifest, signBlock, signV1, xml, zip } from "./build-apk.mjs";
+import { app, el, manifest, ref, signBlock, signV1, table, xml, zip } from "./build-apk.mjs";
 
 const ROOT = process.cwd();
 const PORT = Number(process.env.PORT) || 8099;
@@ -78,7 +78,9 @@ const SLOW = zip(signV1(app({ more: [["big", Buffer.alloc(400 << 20)]] }), maker
 const POWERS = zip([["AndroidManifest.xml", xml(manifest({}, el("application", {}, ...["ACCESSIBILITY_SERVICE", "DEVICE_ADMIN", "NOTIFICATION_LISTENER_SERVICE", "VPN_SERVICE", "INPUT_METHOD"].map((p) => el("service", { permission: P + "BIND_" + p })))))]]);
 const HIDES = zip([["AndroidManifest.xml", xml(manifest({}, el("ask-for", { name: P + "READ_SMS" })))]]), NONE = zip([["AndroidManifest.xml", xml(manifest())]]);
 const NESTED = zip([["AndroidManifest.xml", xml(manifest({}, el("supports-screens", {}, ...asks([P + "READ_SMS"]))))]]);
-const FILES = { powers: POWERS, hides: HIDES, none: NONE, nested: NESTED, slow: SLOW, piece: PIECE, limits: LIMITS, rotated: ROTATED, old: OLD, signed: SIGNED, changed: CHANGED, unsigned: zip(app()), rude: RUDE, broken: Buffer.from("not an app") };
+// its name and its version are not the same on newer phones, and it hides who may start it
+const VARIES = zip([["AndroidManifest.xml", xml(manifest({ versionName: ref(0x7f010001) }, el("application", { label: ref(0x7f010000) }, el("service", { permission: { type: 7, value: 0x7f010000 } }))))], ["resources.arsc", table([["string", [{ values: ["Real Name", "1.0"] }, { sdk: 37, values: ["Fake Name", "2.0"] }]]])]]);
+const FILES = { varies: VARIES, powers: POWERS, hides: HIDES, none: NONE, nested: NESTED, slow: SLOW, piece: PIECE, limits: LIMITS, rotated: ROTATED, old: OLD, signed: SIGNED, changed: CHANGED, unsigned: zip(app()), rude: RUDE, broken: Buffer.from("not an app") };
 const EXT = ".apk";
 const FACTS = [/Test App 🌱/, /Version 1\.2\.3 · Android app/, /Camera\s*Take pictures and video/, /Notifications\s*Send you notifications/, /Plus 1 more, listed by name\./,
   /Name given\s*Example Maker/, new RegExp(fingerprint(maker).match(/.{4}/g).join(" ")), /Signing\s*v2, v3/, /Package\s*example\.test\.app/, /Needs\s*Android 8 or newer/, /Contains\s*7 files/];
@@ -189,6 +191,9 @@ for (const want of [/Accessibility\s*See your screen and tap for you, if you tur
   /VPN\s*Send all your internet traffic through itself, if you turn it on/, /Keyboard\s*See what you type with it, if you turn it on/]) check("a power that isn't a permission shows " + want, want.test(text) && !/found no requests/.test(text), text);
 await choose(pf, "hides"); text = await words(pf);
 check("a permission in an unknown place: the list may not be complete", /names permissions in a place this page doesn’t know, so this list may not be complete/.test(text), text);
+await choose(pf, "varies"); text = await words(pf);
+check("a name that differs by phone is not shown", /^example\.test\.app$/m.test(text) && !/Real|Fake/.test(text) && /Name\s*Couldn’t tell\. It isn’t the same on every phone\./.test(text) && /Version\s*Couldn’t tell\. It isn’t the same on every phone\./.test(text), text);
+check("a guard this page can't follow: the list may not be complete", /this list may not be complete/.test(text), text);
 await choose(pf, "none"); text = await words(pf);
 check("nothing found is only what this page found", /This page found no requests in this file\./.test(text) && !/may not be complete/.test(text), text);
 await choose(pf, "nested"); text = await words(pf);

@@ -19,7 +19,7 @@
   var MB = 1 << 20;
   var CAP = { directory: 32 * MB, manifest: 4 * MB, table: 64 * MB, picture: 4 * MB, side: 2048, block: 32 * MB, v1: 16 * MB,
     unpacked: 1536 * MB, text: 65536, elements: 50000, depth: 64, signers: 10, work: 40e6, svg: MB,
-    beside: 65536, extra: 32, newest: 37 };   // beside, extra: bytes a signature doesn't cover, more than any real app has; newest: Android 17
+    beside: 65536, extra: 32, newest: 37, common: 33 };   // beside, extra: bytes a signature doesn't cover, more than any real app has; newest: Android 17; common: most phones have this one or a newer one
 
   // A sentence the visitor can read. Any other error gets a general one from the page.
   function refuse(sentence){ var e = new Error(sentence); e.say = sentence; throw e; }
@@ -230,17 +230,18 @@
   var ANDROID = { 0x0106000b: 0xffffffff, 0x0106000c: 0xff000000, 0x0106000d: 0 };
   var SWAP = "This app can change what its own permissions mean, so this page can’t say what it asks for.";
   function table(u, spend){
-    var d = view(u), p = 12, types = new Map(), count = 0;
+    var d = view(u), p = 12, types = new Map(), copies = new Map(), count = 0;
     need(d.getUint16(0, true) === 2 && d.getUint16(2, true) === 12 && d.getUint32(4, true) === u.length && d.getUint16(p, true) === 1 && p + d.getUint32(p + 4, true) <= u.length, "not a resource table");
     spend(d.getUint32(p + 8, true));
     var text = strings(u, p, false);
     // Copies for a kind of phone few people have: a country, a screen shape, a car, a watch,
-    // or an Android that isn't out yet. A name or an icon found only there isn't shown.
+    // or a newer Android than most have. An icon found only there isn't shown.
     function rare(c){
-      var stop = c + d.getUint32(c, true), any = function (a, b){ for (a += c, b = Math.min(b + c, stop); a < b; a++) if (u[a]) return true; return false; };
+      var stop = c + d.getUint32(c, true), any = function (a, b){ return some(c, a, b); };
       return any(4, 8) || any(12, 14) || any(16, 24) || any(28, 29) || any(30, 36) || any(48, 64) || (u[c + 29] & 15) > 1 && stop > c + 29
-        || !u[c + 8] && any(9, 12) || d.getUint16(c + 24, true) > CAP.newest;
+        || !u[c + 8] && any(9, 12) || d.getUint16(c + 24, true) > CAP.common;
     }
+    function some(c, a, b){ for (b = Math.min(b + c, c + d.getUint32(c, true)), a += c; a < b; a++) if (u[a]) return true; return false; }
     for (p += d.getUint32(p + 4, true); p < u.length; p = end){
       var end = p + d.getUint32(p + 4, true), q = p + d.getUint16(p + 2, true), pack = d.getUint32(p + 8, true);
       need(d.getUint16(p, true) === 0x200 && end <= u.length && (q === p + 284 || q === p + 288) && pack < 256, "a part doesn’t fit");
@@ -256,9 +257,14 @@
           var id = (pack << 24 | u[q + 8] << 16) >>> 0, c = q + 20;     // c: which phones this copy is for
           var t = { at: q, end: q + len, base: q + head, flags: u[q + 9], n: d.getUint32(q + 12, true), first: q + d.getUint32(q + 16, true),
             lang: u[c + 8] ? String.fromCharCode(u[c + 8], u[c + 9]) : "", density: d.getUint16(c + 14, true), sdk: d.getUint16(c + 24, true),
-            night: d.getUint32(c, true) >= 32 && (u[c + 29] & 0x30) === 0x20 };
+            night: d.getUint32(c, true) >= 32 && (u[c + 29] & 0x30) === 0x20,
+            // For which language: 0 for any, 1 for English, 2 for U.S. English, -1 for another.
+            // Then: only for some networks, and only for some phones, by anything but Android's version.
+            tier: !some(c, 8, 12) ? 0 : bytes(u.subarray(c + 8, c + 10)) !== "en" ? -1 : !some(c, 10, 12) ? 1 : bytes(u.subarray(c + 10, c + 12)) === "US" ? 2 : -1,
+            net: some(c, 4, 8), part: some(c, 4, 8) || some(c, 12, 24) || some(c, 26, 64) };
           need(head === 20 + d.getUint32(c, true) && t.first >= t.base + t.n * (t.flags & 2 ? 2 : 4) && t.first <= t.end, "a part doesn’t fit");
-          if (!types.has(id)) types.set(id, []);
+          if (!types.has(id)) { types.set(id, []); copies.set(id, []); }
+          copies.get(id).push(t);
           if (!rare(c)) types.get(id).push(t);
         }
         q += len;
@@ -282,8 +288,28 @@
       var w = e + d.getUint16(e, true);
       return w + 8 <= t.end ? { type: u[w + 3], value: d.getUint32(w + 4, true) } : null;
     }
+    // Everything a resource can turn out to be: on any phone there is, or on those set to U.S.
+    // English with the Android version `from` or newer. A null among them is a phone that finds nothing.
+    pick.every = function every(id, from, depth){
+      var mine = (copies.get((id & 0xffff0000) >>> 0) || []).map(function (t){ spend(4); return { t: t, x: entry(t, id & 0xffff) }; }).filter(function (m){ return m.x; }), out = [], found = false;
+      // The language counts for more than the rest, and after it the first copy that fits all phones ends the search.
+      if (from != null) mine = [2, 1, 0].map(function (tier){
+        var here = mine.filter(function (m){ return m.t.tier === tier && (!found || m.t.net); });
+        var fits = here.filter(function (m){ return !m.t.part && m.t.sdk <= from; }), top = Math.max.apply(null, fits.map(function (m){ return m.t.sdk; }));
+        if (fits.length) found = true;
+        return here.filter(function (m){ return fits.indexOf(m) < 0 || m.t.sdk === top; });
+      }).flat();
+      if (from == null ? !mine.length : !found) out.push(null);
+      mine.forEach(function (m){
+        var x = m.x;
+        if (x.type === 1) out = out.concat(x.value && (depth || 0) < 8 && out.length < 1000 ? every(x.value, from, (depth || 0) + 1) : [null]);
+        else out.push({ type: x.type, value: x.value, text: x.type === 3 ? text(x.value) : null });
+      });
+      return out;
+    };
+    return pick;
     // The value most phones would use: no special language, light mode, and the sharpest picture.
-    return function pick(id, depth){
+    function pick(id, depth){
       if (id in ANDROID) return { type: 0x1c, value: ANDROID[id], text: null };
       var best = null, rank = function (t){ return [t.night ? 0 : 1, t.lang ? t.lang === "en" ? 1 : 0 : 2, t.density, t.sdk]; };
       (types.get((id & 0xffff0000) >>> 0) || []).forEach(function (t){
@@ -297,7 +323,7 @@
       if (best.x.type === 1) return best.x.value && (depth || 0) < 8 ? pick(best.x.value, (depth || 0) + 1) : null;
       best.x.text = best.x.type === 3 ? text(best.x.value) : null;
       return best.x;
-    };
+    }
   }
   function solve(a, pick){ return a && a.type === 1 ? pick(a.value) : a; }
   function string(a, pick){
@@ -418,6 +444,7 @@
     }
     if (z.twice.has("AndroidManifest.xml") || z.twice.has("resources.arsc")) refuse("This file describes the app twice, and the two may not agree, so this page won’t guess.");
     var own, app, sdk, asks = new Map(), seen = new Set(), complete = true, pick = function (){ return null; };
+    pick.every = function (){ return [null]; };
     // Android reads some elements wherever they are, and tools only ever write them in one place.
     function visit(el, parent){
       need(!/^uses-permission/.test(el.tag) || ASKING.indexOf(el.tag) >= 0, "an unknown kind of permission");
@@ -437,6 +464,7 @@
       if (manifest.texts.some(function (t){ return KNOWN.test(t) && !seen.has(t); })) complete = false;
       own = manifest.own; app = all(manifest, ["application"]); sdk = all(manifest, ["uses-sdk"]);
       need(manifest.tag === "manifest" && app.length <= 1 && sdk.length <= 1, "not a manifest");
+      need(!sdk[0] || !["minSdkVersion", "targetSdkVersion"].some(function (n){ return (attr(sdk[0], n) || {}).type === 1; }), "an Android version kept elsewhere");
       need((own.get("package") || {}).text && (!own.has("split") || own.get("split").type === 3), "no name");
       all(manifest, ASKING).forEach(function (k){
         var name = clean((attr(k, "name") || {}).text), max = attr(k, "maxSdkVersion");
@@ -456,19 +484,38 @@
       refuse("The part that holds this app’s name and pictures is damaged or built in an unusual way, so this page can’t read it.");
     }
 
-    // What guards a part of the app, if it isn't said there, is what guards the whole app.
+    // What guards a part of the app, if it isn't said there, is what guards the whole app. When
+    // the text is kept elsewhere it can differ by phone, so this goes by every text it can be.
+    function texts(a, all){
+      if (!a) return all;
+      var list = a.type === 1 ? pick.every(a.value) : [a], out = list.filter(function (x){ return x && x.type === 3; }).map(function (x){ return x.text; });
+      return a.type === 3 ? out : out.concat(all, out.length < list.length ? [null] : []);   // null: something this page can't tell
+    }
     var powers = new Set();
     (function look(el, all){
-      var a = attr(el, "permission"), guard = a ? string(a, pick) : all, name = guard.replace(/^android\.permission\./, "");
+      var guard = texts(attr(el, "permission"), all);
       if (el.tag === "service" || el.tag === "receiver"){
-        if (name !== guard && POWERS.indexOf(name) >= 0) powers.add(name);
-        if (el.kids.some(function (k){ return string(attr(k, "name"), pick) === "android.app.device_admin"; })) powers.add("BIND_DEVICE_ADMIN");
+        guard.forEach(function (g){
+          if (g == null) complete = false;
+          else if (POWERS.indexOf(g.slice(19)) >= 0 && g.indexOf("android.permission.") === 0) powers.add(g.slice(19));
+        });
+        el.kids.forEach(function (k){
+          var says = texts(attr(k, "name"), []);
+          if (says.indexOf("android.app.device_admin") >= 0) powers.add("BIND_DEVICE_ADMIN");
+          if (says.indexOf(null) >= 0) complete = false;
+        });
       }
       el.kids.forEach(function (k){ look(k, el === app ? guard : all); });
-    })(app || { byId: new Map(), kids: [] }, "");
+    })(app || { byId: new Map(), kids: [] }, []);
 
     function say(a, max){ try { return clean(string(a, pick), max); } catch (e){ return ""; } }
-    function level(name){ var a = solve(attr(sdk, name), pick); return a && a.type === 3 ? clean(a.text, 40) : number(a) || 1; }
+    function level(name){ var a = attr(sdk, name); return a && a.type === 3 ? clean(a.text, 40) : number(a) || 1; }
+    // A name or version kept elsewhere can differ by phone too, and then there isn't one to show.
+    var min = level("minSdkVersion"), varies = [];
+    function one(a, what, max){
+      if (a && a.type === 1 && new Set(pick.every(a.value, typeof min === "number" ? min : 1).map(function (x){ return string(x); })).size > 1){ varies.push(what); return ""; }
+      return say(a && a.type === 1 ? pick.every(a.value, typeof min === "number" ? min : 1)[0] : a, max);
+    }
     var icon = "";
     try {
       var art = app ? await drawing(z, pick, attr(app, "icon"), spend, 0) : "";
@@ -478,11 +525,11 @@
     z.list.forEach(function (e){ if (!/\/$/.test(e.name)){ files++; unpacked += e.size; } });
     return {
       zip: z, icon: icon, size: blob.size, files: files, unpacked: unpacked,
-      name: say(attr(app, "label"), 120), id: say(own.get("package")), version: say(attr(manifest, "versionName"), 80),
+      name: one(attr(app, "label"), "name", 120), id: say(own.get("package")), version: one(attr(manifest, "versionName"), "version", 80), varies: varies,
       piece: say(own.get("split")),
       pieces: string(attr(manifest, "requiredSplitTypes"), pick) !== "" || !!(attr(manifest, "isSplitRequired") || {}).value
         || all(app, ["meta-data"]).some(function (k){ return say(attr(k, "name")) === "com.android.vending.splits.required" && !!(attr(k, "value") || {}).value; }),
-      minSdk: level("minSdkVersion"), targetSdk: level(attr(sdk, "targetSdkVersion") ? "targetSdkVersion" : "minSdkVersion"),
+      minSdk: min, targetSdk: level(attr(sdk, "targetSdkVersion") ? "targetSdkVersion" : "minSdkVersion"),
       permissions: Array.from(asks, function (x){ return { name: x[0], maxSdk: x[1] }; }), powers: Array.from(powers), complete: complete
     };
   }
@@ -490,7 +537,8 @@
   // ---------- Signatures ----------
   // Every kind Android has: v1 lists a hash of each file; v2, v3, and v3.1 hash the whole
   // APK in 1 MB pieces and sit in a block just before the ZIP's list of contents.
-  var SCHEME = { 0x7109871a: "v2", 0xf05368c0: "v3", 0x1b93ad61: "v3.1" };
+  // v3.2, new in Android 17, adds a second key of a kind this page can't check.
+  var SCHEME = { 0x7109871a: "v2", 0xf05368c0: "v3", 0x1b93ad61: "v3.1" }, HYBRID = 0x70e1c89f;
   // Other things known to sit in that block: Google's own records, and a source stamp.
   var PADDING = 0x42726577, EXPECTED = [0x504b4453, 0x2146444e, 0x2b09189e, 0x6dff800d];
   // [hash, padded the PSS way]. The first byte of the number says which kind of key it needs.
@@ -499,8 +547,8 @@
   var ALGORITHM = { 0x0421: ["SHA-256"], 0x0423: ["SHA-256"], 0x0425: ["SHA-256"], 0x0101: ["SHA-256", true], 0x0102: ["SHA-512", true], 0x0103: ["SHA-256"], 0x0104: ["SHA-512"], 0x0201: ["SHA-256"], 0x0202: ["SHA-512"], 0x0301: ["SHA-256"] };
   var KEY = { 1: "1.2.840.113549.1.1.1", 2: "1.2.840.10045.2.1", 3: "1.2.840.10040.4.1" }, VERITY = { 0x0421: 1, 0x0423: 2, 0x0425: 3 };
   // Notes a signer leaves so that nobody can cut out the newer signature: v2 says there was
-  // a v3, and v3 says there was a v3.1.
-  var V3_STRIPPED = 0xbeeff00d, V31_STRIPPED = 0x559f8b02;
+  // a v3, and v3 says there was a v3.1. The last two, in either, say there was a v3.2.
+  var V3_STRIPPED = 0xbeeff00d, V31_STRIPPED = 0x559f8b02, V32_STRIPPED = [0xbf940529, 0x9f06b79c];
 
   function item(u, p){ need(p + 4 <= u.length, "bad signing block"); var n = view(u).getUint32(p, true); need(p + 4 + n <= u.length, "bad signing block"); return u.subarray(p + 4, p + 4 + n); }
   function items(u){
@@ -531,7 +579,7 @@
 
   // `from` on a signer is the first Android that goes by it. They differ after a key was replaced.
   async function signature(app, tick){
-    var z = app.zip, out = { state: "unsigned", schemes: [], signers: [], loose: false, old: false }, sums = {}, checks = [], ids = new Map(), v3 = false, v31 = false, ranges = { "v3": [], "v3.1": [] };
+    var z = app.zip, out = { state: "unsigned", schemes: [], signers: [], loose: false, old: false }, sums = {}, checks = [], ids = new Map(), v3 = false, v31 = false, hybrid = false, ranges = { "v3": [], "v3.1": [] };
     tick = tick || function (){ /* nobody is watching */ };
     function add(cert, from){
       var known = out.signers.find(function (s){ return s.fingerprint === cert.fingerprint; });
@@ -557,12 +605,13 @@
           if (item(value, 0).length + 4 !== value.length) out.loose = true;
           need(signers.length && signers.length <= CAP.signers, "bad signing block");
           for (var s of signers) checks.push(await checkBlock(s, scheme, at));
-        } else if (id === PADDING ? value.some(Boolean) : EXPECTED.indexOf(id) < 0 || value.length > CAP.beside) out.loose = true;
+        } else if (id === HYBRID){ out.schemes.push("v3.2 (not checked)"); checks.push(null); hybrid = true; }
+        else if (id === PADDING ? value.some(Boolean) : EXPECTED.indexOf(id) < 0 || value.length > CAP.beside) out.loose = true;
       }
     }
     if (ids.size){
       if ((v3 || ids.has(0x1b93ad61)) && !ids.has(0xf05368c0) || v31 && !ids.has(0x1b93ad61)) checks.push(false);
-      if (ids.has(0xf05368c0) && !everyPhone()) checks.push(false);
+      if (ids.has(0xf05368c0) && !hybrid && !everyPhone()) checks.push(false);
       if (z.dirEnd !== z.end) checks.push(null);
       if (made.length && app.minSdk < 24) out.schemes.push("v1 (not checked)");   // only phones older than Android 7 use it
     } else if (made.length){
@@ -605,6 +654,7 @@
       if (r + 4 <= signed.length) items(item(signed, r)).map(pair).forEach(function (x){
         if (scheme === "v2" && x[0] === V3_STRIPPED && x[1].length >= 4 && view(x[1]).getUint32(0, true) === 3) v3 = true;
         if (scheme === "v3" && x[0] === V31_STRIPPED) v31 = true;
+        if (V32_STRIPPED.indexOf(x[0]) >= 0){ checks.push(null); hybrid = true; }
       });
       var sigs = items(item(s, q)).map(pair); q += 4 + item(s, q).length;
       var key = item(s, q), cert = await C.certificate(certs[0]), type = C.oid(C.kids(C.kids(C.der(key))[0])[0]), want = new Map(digests);

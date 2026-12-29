@@ -260,8 +260,9 @@
     dataView.append(summary(f, ver + (f.piece ? "One piece of an Android app" : "Android app")), grid);
     grid.appendChild(permissions(f));
     grid.append(signed, section("App",
+      kv("Name", f.varies.indexOf("name") >= 0 ? "Couldn’t tell. It isn’t the same on every phone." : ""),
       kv("Package", f.id),
-      kv("Version", ver === "Version " + f.version + " · " ? "" : f.version),
+      kv("Version", f.varies.indexOf("version") >= 0 ? "Couldn’t tell. It isn’t the same on every phone." : ver === "Version " + f.version + " · " ? "" : f.version),
       kv("Needs", f.piece ? "" : typeof f.minSdk === "string" ? "A test version of Android (" + f.minSdk + ")" : f.minSdk > 1 ? android(f.minSdk) + " or newer" : "Any Android version"),
       kv("File size", size(f.size)),
       kv("Contains", count(f.files, "file", "files") + ", " + size(f.unpacked) + " unpacked"),
@@ -299,7 +300,7 @@
       size: 8412160, files: 412, unpacked: 15231044, name: "Garden Diary", id: "example.garden.diary", version: "1.4", piece: "", pieces: false, minSdk: 26,
       permissions: ["CAMERA", "READ_MEDIA_IMAGES", "ACCESS_COARSE_LOCATION", "POST_NOTIFICATIONS", "INTERNET", "ACCESS_NETWORK_STATE", "VIBRATE"]
         .map(function(p){ return { name: "android.permission." + p, maxSdk: null }; }),
-      powers: [], complete: true
+      powers: [], complete: true, varies: []
     },
     signature: { state: "unchanged", schemes: ["v2", "v3"], loose: false, signers: [{ name: "Example Garden Club", fingerprint: "0123456789abcdef".repeat(4) }] }
   };

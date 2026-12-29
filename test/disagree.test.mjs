@@ -70,10 +70,25 @@ test("a manifest with more than 5,000 numbered names is read to the end", async 
 });
 test("a name only odd phones would show, and a second resource table", async () => {
   const name = async (...copies) => (await open(zip([["AndroidManifest.xml", xml(manifest({}, el("application", { label: ref(0x7f010000) })))], ["resources.arsc", table([["string", copies]])]]))).name;
-  const good = { values: ["Good"] };
-  assert.equal(await name(good, { sdk: 10000, values: ["Fake"] }), "Good", "an Android that doesn't exist");
-  for (const [what, set] of [["a country", [[4, 200]]], ["a car", [[29, 3]]], ["a wide screen", [[33, 9]]], ["a small screen", [[28, 1]]]]) assert.equal(await name(good, { sdk: 26, set, values: ["Fake"] }), "Good", what);
-  assert.equal(await name({ sdk: 21, values: ["Fake"] }, { density: 480, values: ["Good"] }), "Good", "Android goes by the screen before the version");
+  const good = { values: ["Good"] }, facts = async (tree, copies) => open(zip([["AndroidManifest.xml", xml(tree)], ["resources.arsc", table([["string", copies]])]])), label = el("application", { label: ref(0x7f010000) });
+  // when it isn't the same on every phone, there is none to show
+  for (const sdk of [27, 34, 37, 10000]) assert.equal(await name(good, { sdk, values: ["Fake"] }), "", "from Android level " + sdk);
+  for (const [what, set] of [["a country", [[4, 200]]], ["a car", [[29, 3]]], ["a wide screen", [[33, 9]]], ["a small screen", [[28, 1]]], ["night", [[29, 0x20]]], ["a sharp screen", [[14, 224]]], ["another script", [[36, 65]]]]) assert.equal(await name(good, { sdk: 26, set, values: ["Fake"] }), "", what);
+  // that the two agree is fine, and so is a copy no phone this app runs on would use
+  assert.equal(await name(good, { sdk: 34, values: ["Good"] }), "Good");
+  assert.equal((await facts(manifest({}, label), [good, { sdk: 26, values: ["Newer"] }])).name, "Newer", "from Android 8 on, which the app needs anyway");
+  assert.equal((await facts(el("manifest", base, el("uses-sdk", { minSdkVersion: 25 }), label), [good, { sdk: 26, values: ["Newer"] }])).name, "", "and one version older");
+  // the language: what a phone set to U.S. English shows
+  const en = { lang: "en", values: ["English"] }, us = { lang: "en", set: [[10, 85], [11, 83]], values: ["American"] }, fr = { lang: "fr", values: ["Bon"] };
+  assert.equal(await name(good, fr), "Good");
+  assert.equal(await name(good, en, fr), "English");
+  assert.equal(await name(good, us, en, { lang: "en", set: [[10, 71], [11, 66]], values: ["British"] }), "American");
+  assert.equal(await name(good, { ...us, sdk: 34 }, en), "", "newer phones only");
+  assert.equal(await name(en, { set: [[4, 200]], values: ["Fake"] }), "", "one network only, which counts for more than the language");
+  assert.equal(await name(fr, { sdk: 34, values: ["Good"] }), "", "none at all on older phones");
+  const a = await facts(manifest({ versionName: ref(0x7f010000) }, el("application", { label: ref(0x7f010001) })), [{ values: ["1.0", ref(0x7f010002), "Good"] }, { sdk: 37, values: ["2.0", null, "Fake"] }]);
+  assert.deepEqual([a.name, a.version, a.varies], ["", "", ["name", "version"]], "a version, and a name found by way of another");
+  await assert.rejects(facts(el("manifest", base, el("uses-sdk", { minSdkVersion: ref(0x7f010000) })), [good]), (e) => /damaged/.test(e.say), "the oldest Android, kept elsewhere");
   const two = app(); two.push(two.find(([n]) => n === "resources.arsc"));
   await assert.rejects(open(zip(two)), (e) => /twice/.test(e.say));
 });
@@ -246,6 +261,30 @@ test("powers that aren't permissions", async () => {
   assert.deepEqual(await powers(34, {}, el("activity", { permission: "android.permission.BIND_VPN_SERVICE" }), el("service", { permission: "android.permission.BIND_JOB_SERVICE" }), el("receiver")), []);
 });
 
+test("a guard kept elsewhere counts whichever phone it is for", async () => {
+  const VPN = "android.permission.BIND_VPN_SERVICE", see = async (app, guard, ...copies) => { const a = await open(zip([["AndroidManifest.xml", xml(manifest({}, el("application", app, el("service", { permission: guard }))))], ["resources.arsc", table([["string", copies]])]])); return [a.powers, a.complete]; };
+  for (const [what, copy] of [["the newest Android", { sdk: 37 }], ["no Android there is", { sdk: 10000 }], ["a language", { lang: "fr" }], ["a watch", { set: [[29, 6]] }], ["a network", { set: [[4, 200]] }], ["night", { night: true }]]) {
+    assert.deepEqual(await see({}, ref(0x7f010000), { values: ["a.b.C"] }, { ...copy, values: [VPN] }), [["BIND_VPN_SERVICE"], true], what);
+    assert.deepEqual(await see({}, ref(0x7f010000), { values: [VPN] }, { ...copy, values: ["a.b.C"] }), [["BIND_VPN_SERVICE"], true], "the other way around, " + what);
+  }
+  // Android ignores a guard that differs by phone, and then the one for the whole app counts
+  assert.deepEqual(await see({ permission: VPN }, ref(0x7f010000), { values: ["a.b.C"] }), [["BIND_VPN_SERVICE"], true]);
+  // what this page can't follow may be anything
+  for (const [what, guard] of [["a moving number", { type: 7, value: 0x7f010000 }], ["a moving name", { type: 8, value: 0x7f010000 }], ["a style's value", { type: 2, value: 0x7f010000 }], ["nothing", { type: 1, value: 0 }], ["empty", { type: 0, value: 0 }], ["a missing text", ref(0x7f010009)], ["Android's own", ref(0x01040000)], ["a loop", ref(0x7f010001)]])
+    assert.deepEqual(await see({}, guard, { values: ["a.b.C", ref(0x7f010001)] }), [[], false], what);
+  const old = await open(pack(manifest({}, el("application", {}, el("receiver", {}, el("meta-data", { name: { type: 7, value: 0x7f010000 } }))))));
+  assert.deepEqual([old.powers, old.complete], [[], false], "a device admin the old way, said out of reach");
+  assert.deepEqual(await see({ permission: { type: 7, value: 0x7f010000 } }, "a.b.C", { values: [VPN] }), [[], true], "the part has a guard of its own");
+});
+test("a signature of the kind Android 17 added", async () => {
+  const see = async (...x) => { const s = await check(signBlock(plain, ...x)); return [s.state, s.schemes.join()]; }, HYBRID = [0x70e1c89f, u32(4, 0)];
+  assert.deepEqual(await see([["v2", rsa], ["v3", rsa]], [HYBRID]), ["unchecked", "v2,v3,v3.2 (not checked)"]);
+  assert.deepEqual(await see([["v2", rsa], ["v3", rsa, { sdk: [28, 36] }]], [HYBRID]), ["unchecked", "v2,v3,v3.2 (not checked)"], "the newest phones go by it alone");
+  for (const note of [0xbf940529, 0x9f06b79c]) for (const [what, blocks] of [["v3", [["v3", rsa, { notes: [[note, u32(37)]] }]]], ["v3.1", [["v3", rsa, { sdk: [28, 32] }], ["v3.1", rsa, { sdk: 33, notes: [[note, u32(37)]] }]]]])
+    assert.equal((await see(blocks))[0], "unchecked", what + " says there was one, and it is gone");
+  const b = Buffer.from(signBlock(plain, [["v3", rsa]], [HYBRID])); b[b.indexOf("Test App")] ^= 1;
+  assert.equal(await state(b), "changed", "a changed file is still called changed");
+});
 test("every phone must find exactly one signer", async () => {
   const at = (...blocks) => state(signBlock(plain, blocks));
   assert.equal(await at(["v3.1", ec, { sdk: 33 }]), "changed", "v3.1 without v3");
