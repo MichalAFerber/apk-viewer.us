@@ -9,7 +9,7 @@ accounts and no uploads. Everything runs locally in your browser.
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
 > **Class A (open source).** Part of the **[File Viewer](https://file-viewer.us/) family**:
-> APK, Audio, Cert, Data, DOCX, EML, ePUB, EXE, HTML, Image, Log, Markdown, PDF, PPTX,
+> APK, Audio, Cert, Data, DMG, DOCX, EML, ePUB, EXE, HTML, Image, Log, Markdown, PDF, PPTX,
 > PUB, Sheets, and Video each have their own viewer.
 
 ## Features
@@ -46,7 +46,8 @@ python3 -m http.server 8080   # then open http://localhost:8080
 An APK is a ZIP file. [`apk-core.js`](apk-core.js) reads its list of contents, the packed
 `AndroidManifest.xml`, and the resource table, then checks the signature.
 [`sign-core.js`](sign-core.js) holds the certificate and signature code, and is the same file
-in [exe-viewer.us](https://github.com/MichalAFerber/exe-viewer.us).
+in [dmg-viewer.us](https://github.com/MichalAFerber/dmg-viewer.us) and
+[exe-viewer.us](https://github.com/MichalAFerber/exe-viewer.us).
 SHA-1 and SHA-256 are computed a piece at a time, so a large file is never held in memory. The
 page puts text from a file on the screen only as text, and the content security policy in
 [`_headers`](_headers) allows connections only to the page counter.

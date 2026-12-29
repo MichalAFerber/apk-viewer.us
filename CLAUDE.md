@@ -36,6 +36,7 @@ does. Standards are in `../tgwab-standards/DEV-STANDARDS.md`.
 - A text in the resource table can differ by phone. Use `pick.every` for anything a visitor relies on,
   and `pick` only for the icon.
 - Test files are built by `test/build-apk.mjs`. Never commit someone else's program.
-- `sign-core.js` and `test/der.mjs` are the same files in apk-viewer.us and exe-viewer.us.
-  `page-view.js` and `test/page-view.mjs` are the same in every viewer. Change them together.
+- `sign-core.js` and `test/der.mjs` are the same files in apk-viewer.us, dmg-viewer.us, and
+  exe-viewer.us. `page-view.js` and `test/page-view.mjs` are the same in every viewer. Change them
+  together.
 - The menu and the `FAMILY` lists in `app.js` are shared by every viewer.
