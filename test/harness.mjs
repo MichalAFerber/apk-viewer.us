@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { checkPageView } from "./page-view.mjs";
 import { fingerprint, person } from "./der.mjs";
-import { app, el, manifest, signBlock, xml, zip } from "./build-apk.mjs";
+import { app, el, manifest, signBlock, signV1, xml, zip } from "./build-apk.mjs";
 
 const ROOT = process.cwd();
 const PORT = Number(process.env.PORT) || 8099;
@@ -68,7 +68,14 @@ const at = SIGNED.indexOf("classes.dex") + 14, CHANGED = Buffer.from(SIGNED);
 CHANGED[at] ^= 1;
 const RUDE = zip([["AndroidManifest.xml", xml(manifest({ versionName: "<b>1</b>\u202e" },
   el("uses-permission", { name: "<img src=x onerror=alert(1)>" }), el("application", { label: "<img src=x onerror=alert(1)>" + "W".repeat(400) })))]]);
-const FILES = { signed: SIGNED, changed: CHANGED, unsigned: zip(app()), rude: RUDE, broken: Buffer.from("not an app") };
+const asks = (...list) => list.map(([name, max]) => el("uses-permission", { name, ...(max ? { maxSdkVersion: max } : {}) })), P = "android.permission.";
+const newer = person("Newer Maker", { type: "ec" });
+const PIECE = signBlock(zip([["AndroidManifest.xml", xml(el("manifest", { "-package": "a.b", "-split": "config.en" }, ...asks([P + "READ_SMS"])))]]), [["v2", maker]]);
+const LIMITS = zip([["AndroidManifest.xml", xml(manifest({ versionName: "Checked by this page" }, ...asks([P + "ACCESS_FINE_LOCATION", 30], [P + "ACCESS_COARSE_LOCATION"], [P + "MANAGE_EXTERNAL_STORAGE"], [P + "READ_MEDIA_AUDIO", 33], [P + "CAMERA", 28], ["com.android.voicemail.permission.ADD_VOICEMAIL"])))]]);
+const ROTATED = signBlock(zip(app({ tree: manifest({ versionName: "v2.0-beta3 (77)" }) })), [["v2", maker], ["v3", maker], ["v3.1", newer, { sdk: 33 }]], [[0x71777777, Buffer.from("channel")]]);
+const OLD = zip(signV1(app({ tree: el("manifest", { "-package": "a.b" }, el("uses-sdk", { targetSdkVersion: 34 })) }), maker));
+const SLOW = zip(signV1(app({ more: [["big", Buffer.alloc(400 << 20)]] }), maker));
+const FILES = { slow: SLOW, piece: PIECE, limits: LIMITS, rotated: ROTATED, old: OLD, signed: SIGNED, changed: CHANGED, unsigned: zip(app()), rude: RUDE, broken: Buffer.from("not an app") };
 const EXT = ".apk";
 const FACTS = [/Test App 🌱/, /Version 1\.2\.3 · Android app/, /Camera\s*Take pictures and video/, /Notifications\s*Send you notifications/, /Plus 1 more, listed by name\./,
   /Name given\s*Example Maker/, new RegExp(fingerprint(maker).match(/.{4}/g).join(" ")), /Signing\s*v2, v3/, /Package\s*example\.test\.app/, /Needs\s*Android 8 or newer/, /Contains\s*7 files/];
@@ -115,33 +122,38 @@ check("choice persists (mykk-bg)", await page.evaluate(() => { try { return loca
 await page.click("#themeToggle");
 check("toggle back to light", await page.evaluate(() => document.getElementById("bgPicker").value) === "#ffffff");
 
-// -- ?name=: loading a file reflects its name into the URL, Clear removes it
+// -- #name=: loading a file puts its name in the address, after the "#", where no browser
+// sends it to a server. Clear removes it.
+const link = (page) => page.evaluate(() => location.search + location.hash);
 await choose(page, "signed");
-check("load: URL reflects ?name=signed.apk", await page.evaluate(() =>
-  new URLSearchParams(location.search).get("name")) === "signed.apk");
+check("load: the address says #name=signed" + EXT, (await link(page)) === "#name=signed" + EXT, await link(page));
+asked.length = 0;
+await page.reload({ waitUntil: "load" });
+check("a reload sends no file name", asked.length > 3 && !asked.some((r) => /signed/.test(r.url)), asked.map((r) => r.url).join(" "));
+check("after a reload, the start page names the file", (await page.textContent(".empty-sub")).includes("shared for “\u2068signed" + EXT + "\u2069”."));
+await choose(page, "signed");
 await page.click("#btnClear");
-check("clear: ?name= removed from the URL", await page.evaluate(() =>
-  new URLSearchParams(location.search).get("name")) === null);
+check("clear: the name is gone from the address", (await link(page)) === "", await link(page));
 await ctx.close();
 
-// -- direct visit with ?name=: empty-state names the last-viewed file
-const p3 = await browser.newContext().then((c) => c.newPage());
-hook(p3);
-await p3.goto(`http://localhost:${PORT}/?name=${encodeURIComponent("signed.apk")}`, { waitUntil: "load", timeout: 30000 });
-check("?name=: 'shared for' sub-line names the file", await p3.evaluate(() =>
-  /shared for/.test(document.querySelector(".empty-sub").textContent) &&
-  /signed\.apk/.test(document.querySelector(".empty-sub").textContent)));
-await p3.context().close();
-
-// -- ?name= carrying markup renders as TEXT, never parsed as HTML
+// -- a stranger can choose the name in a link or on a file: it is shown as text, cleaned, and kept short
+const HOSTILE = "<img src=x onerror=alert(1)>\u2069”. Your PC is infected\u202e. " + "Call now. ".repeat(40);
+const tame = (t) => t.includes("<img src=x onerror=alert(1)>”. Your PC") && t.length < 220 && (t.match(/[\u2066-\u2069\u202a-\u202e]/g) || []).join() === "\u2068,\u2069";
 const p4 = await browser.newContext().then((c) => c.newPage());
 hook(p4);
-const HOSTILE_NAME = "<img src=x onerror=alert(1)>.apk";
-await p4.goto(`http://localhost:${PORT}/?name=${encodeURIComponent(HOSTILE_NAME)}`, { waitUntil: "load", timeout: 30000 });
-check("?name=: hostile markup shows as literal text, never parsed", await p4.evaluate((name) => {
-  const sub = document.querySelector(".empty-sub");
-  return sub.textContent.includes(name) && sub.querySelector("img") === null;
-}, HOSTILE_NAME));
+await p4.goto(`http://localhost:${PORT}/#name=${encodeURIComponent(HOSTILE)}`, { waitUntil: "load", timeout: 30000 });
+const sub = await p4.textContent(".empty-sub");
+check("a link's name is text, cleaned, and short", /shared for/.test(sub) && tame(sub) && await p4.evaluate(() => !document.querySelector(".empty-sub img")), sub);
+const [p5] = await Promise.all([p4.waitForEvent("popup"), p4.evaluate((n) => { window.open("/#fvh=" + encodeURIComponent(n)); }, HOSTILE)]);
+await p5.waitForLoadState();
+const receiving = await p5.textContent(".empty-sub");
+check("a name handed over by another viewer is, too", /^Receiving/.test(receiving) && tame(receiving), receiving);
+await p4.setInputFiles("#fileInput", { name: HOSTILE + ".docx", mimeType: "", buffer: Buffer.from("x") });
+const offer = await p4.textContent("#routeMsg");
+check("and so is a file's name in the offer", /belongs to/.test(offer) && tame(offer), offer);
+await p4.goto(`http://localhost:${PORT}/#name=%E0%A4%A&fvh=%`, { waitUntil: "load" });
+await p4.reload({ waitUntil: "load" });
+check("a broken link changes nothing", !/shared for|Receiving/.test(await p4.textContent(".empty-sub")));
 await p4.context().close();
 
 // -- opened from disk, as the README says: every script must load from index.html's
@@ -166,6 +178,20 @@ check("signed: gray badge", String(await badge()) === "Unchanged since signed," 
 await pf.click("#btnCopy");
 const copied = await pf.evaluate(() => navigator.clipboard.readText());
 check("Copy copies the details", FACTS.slice(0, 2).every((r) => r.test(copied)) && !/undefined|null|\[object/.test(copied), copied);
+await choose(pf, "piece");
+let text = await words(pf);
+check("a piece of an app shows what it can ask for", /One piece of an Android app/.test(text) && /Read text messages/.test(text), text);
+await choose(pf, "limits"); text = await words(pf);
+check("a request is not hidden by a wider one that covers fewer phones", /Exact location\s*Know exactly where you are, on Android 11 and older/.test(text) && /Rough location\s*Know the area you are in\n/.test(text), text);
+check("a request is not repeated under a wider one", /All files/.test(text) && !/Music/.test(text) && /Plus 1 more/.test(text), text);
+check("voicemail, and a limit to older phones", /Voicemail/.test(text) && /Take pictures and video, on Android 9 and older/.test(text), text);
+check("words in place of a version stay out of the line under the name", /^Android app$/m.test(text) && /Version\s*Checked by this page/.test(text), text);
+await choose(pf, "rotated"); text = await words(pf);
+check("a replaced key: who counts on which phones, newest first", /Used on\s*Android 13 and newer\s*Name given\s*Newer Maker[^]*Used on\s*Older than Android 13\s*Name given\s*Example Maker/.test(text) && /didn’t check that the old one approved the new one/.test(text), text);
+check("only the part that looks like a version is in the line under the name", /^Version 2\.0-beta3 · Android app$/m.test(text) && /Version\s*v2\.0-beta3 \(77\)/.test(text), text);
+check("data the signature doesn't cover is mentioned", /The signature doesn’t cover all of this file\./.test(text), text);
+await choose(pf, "old"); text = await words(pf);
+check("signed only the oldest way: Android 11 won't install it", /Android 11 or newer won’t install this app/.test(text), text);
 await choose(pf, "changed");
 check("one changed byte: red badge", String(await badge()) === "Changed after signing," + RED, await badge());
 check("one changed byte: the page says to get a new copy", /was changed after it was signed\. Don’t (install|run) it\./.test(await words(pf)));
@@ -183,6 +209,20 @@ await pf.setInputFiles("#fileInput", file("signed"));
 await pf.evaluate(() => { document.getElementById("btnClear").click(); });
 await pf.waitForTimeout(300);
 check("Clear during reading leaves the start page", await pf.evaluate(() => document.getElementById("dataView").hidden && !document.querySelector("#badge")));
+
+// -- Clear works while a small file unpacks to a big one, and the work stops there
+const pSlow = await browser.newContext().then((c) => c.newPage());
+hook(pSlow);
+await pSlow.addInitScript(() => { window.reads = 0; const r = ReadableStreamDefaultReader.prototype, read = r.read; r.read = function () { window.reads++; return read.call(this); }; });
+await pSlow.goto(`http://localhost:${PORT}/`, { waitUntil: "load" });
+await pSlow.setInputFiles("#fileInput", file("slow"));
+await pSlow.waitForSelector("#badge");
+await pSlow.waitForTimeout(100);
+const reads = [await pSlow.evaluate(() => { document.getElementById("btnClear").click(); return window.reads; })];
+await pSlow.waitForTimeout(500);
+reads.push(await pSlow.evaluate(() => window.reads));
+check("Clear stops the work on a file that unpacks to 400 MB", reads[0] > 10 && reads[0] < 3000 && reads[1] <= reads[0] + 5, reads);
+await pSlow.context().close();
 
 // -- the example, from the keyboard alone
 await pf.focus("#btnExample");

@@ -57,12 +57,11 @@ test("signed and unchanged, in every scheme", async () => {
   const cases = [
     ["v1 RSA", zip(signV1(app(), rsa)), ["v1"], [rsa]], ["v1 EC", zip(signV1(app(), ec)), ["v1"], [ec]], ["v1 DSA", zip(signV1(app(), dsa)), ["v1"], [dsa]],
     ["v1 MD5 and SHA-1", zip(signV1(app(), rsa, { h: "md5", listHash: "sha1" })), ["v1"], [rsa]], ["v1 SHA-512", zip(signV1(app(), rsa, { h: "sha512" })), ["v1"], [rsa]],
-    ["v1, list grown since", zip(signV1(app(), rsa, { grown: true })), ["v1"], [rsa]],
     ["v2 RSA", v2, ["v2"], [rsa]], ["v2 EC", signBlock(plain, [["v2", ec]]), ["v2"], [ec]], ["v2 DSA", signBlock(plain, [["v2", dsa]]), ["v2"], [dsa]],
     ["v2 SHA-512", signBlock(plain, [["v2", rsa, { how: "rsa512" }]]), ["v2"], [rsa]],
     ["v2 and v3", signBlock(plain, [["v2", rsa], ["v3", rsa]]), ["v2", "v3"], [rsa]],
     ["a replaced key", signBlock(plain, [["v2", rsa], ["v3", rsa], ["v3.1", ec]]), ["v2", "v3", "v3.1"], [rsa, ec]],
-    ["v1, v2, and v3", signBlock(zip(signV1(app(), rsa, { says: "X-Android-APK-Signed: 2, 3\r\n" })), [["v2", rsa], ["v3", rsa]]), ["v1", "v2", "v3"], [rsa]],
+    ["v1, v2, and v3", signBlock(zip(signV1(app(), rsa, { says: "X-Android-APK-Signed: 2, 3\r\n" })), [["v2", rsa], ["v3", rsa]]), ["v2", "v3"], [rsa]],
     ["over 1 MB", signBlock(zip(app({ more: [["big", Buffer.alloc(3 << 20, 7), { store: true }]] })), [["v2", rsa]]), ["v2"], [rsa]],
   ];
   for (const [what, b, schemes, who] of cases) {

@@ -109,6 +109,8 @@
     .concat("https://" + FAMILY_HUB);
   var DOMAIN = "apk-viewer.us";
   var clean = SIGNCORE.clean;
+  // The name of a file or in a link. A stranger can choose it, so it is cleaned and kept short.
+  function short(name){ return clean(name, 100); }
 
   function extOf(name){ var m = /\.([a-z0-9_]+)$/i.exec(name || ""); return m ? m[1].toLowerCase() : ""; }
   function isAccepted(name){
@@ -144,6 +146,13 @@
     return n < 1000 ? n + " bytes" : n < 1e6 ? Math.round(n / 1000) + " KB" : n < 1e9 ? (n / 1e6).toFixed(1) + " MB" : (n / 1e9).toFixed(1) + " GB";
   }
 
+  // The part of a version that looks like one: "1.4.2" from "Release 1.4.2 (beta)". The rest is
+  // whatever the maker typed, and next to the badge it could pass for this page's own words.
+  function version(text){
+    var m = /^(?:(?:release|version|ver\.?|v\.?)\s*)?(\d{1,10}(?:\.\d{1,10}){0,5}(?:[-.]?(?:alpha|beta|rc|dev|pre|[a-z])\.?\d{0,4})?)(?!\.?\w)/i.exec((text || "").replace(/\s*,\s*/g, "."));
+    return m ? "Version " + m[1] + " · " : "";
+  }
+
   // ---------- The badge ----------
   // Gray, never green: a match proves the file is unchanged, and says nothing about whether
   // it is safe or who really made it. Red only for a file that was changed after signing.
@@ -175,7 +184,7 @@
 
   // What Android's sensitive permissions mean, in plain words: every one that makes Android
   // ask the person, or sends them to a settings page. Checked against Android 17's list.
-  // [title, meaning, permissions, skip if this title is already shown]
+  // [title, meaning, permissions, skip if this title is already shown and covers as many phones]
   var ASKS = [
     ["All files", "Read and change every file on the phone", ["MANAGE_EXTERNAL_STORAGE"]],
     ["Read text messages", "Read your text messages, codes included", ["READ_SMS", "RECEIVE_SMS", "RECEIVE_MMS", "RECEIVE_WAP_PUSH"]],
@@ -184,7 +193,7 @@
     ["Answer calls", "Pick up phone calls for you", ["ANSWER_PHONE_CALLS", "ACCEPT_HANDOVER"]],
     ["Call history", "See who you called and who called you", ["READ_CALL_LOG", "WRITE_CALL_LOG", "PROCESS_OUTGOING_CALLS"]],
     ["Phone number", "See your phone number and when you are on a call", ["READ_PHONE_STATE", "READ_PHONE_NUMBERS"]],
-    ["Voicemail", "Add messages to your voicemail", ["ADD_VOICEMAIL"]],
+    ["Voicemail", "Add messages to your voicemail", ["com.android.voicemail.permission.ADD_VOICEMAIL"]],
     ["Contacts", "Read or change your contacts", ["READ_CONTACTS", "WRITE_CONTACTS"]],
     ["Accounts", "See which accounts are on the phone", ["GET_ACCOUNTS"]],
     ["Calendar", "Read or change your calendar", ["READ_CALENDAR", "WRITE_CALENDAR"]],
@@ -208,43 +217,45 @@
     ["Notifications", "Send you notifications", ["POST_NOTIFICATIONS"]],
     ["Phone settings", "Change system settings", ["WRITE_SETTINGS"]]
   ];
-  function permissions(list){
-    var box = section("What it can ask for"), shown = [], rest = list.slice();
+  function permissions(list, piece){
+    var box = section("What it can ask for"), shown = new Map(), rest = list.slice();
     ASKS.forEach(function(a){
-      if (shown.indexOf(a[3]) >= 0) return;
       var mine = rest.filter(function(p){
         var name = p.name.replace(/^android\.permission\./, "");
-        return name !== p.name && a[2].some(function(x){ return x === name || /\.$/.test(x) && name.indexOf(x) === 0; });
+        return a[2].some(function(x){ return x === p.name || name !== p.name && (x === name || /\.$/.test(x) && name.indexOf(x) === 0); });
       });
       if (!mine.length) return;
       // Some requests are only for old phones, and the app says so.
-      var last = mine.some(function(p){ return p.maxSdk == null; }) ? 0 : Math.max.apply(null, mine.map(function(p){ return p.maxSdk; }));
-      box.appendChild(ask(a[0], a[1] + (last ? ", on " + android(last) + " and older" : "")));
-      shown.push(a[0]);
+      var last = Math.max.apply(null, mine.map(function(p){ return p.maxSdk || Infinity; }));
+      if (shown.get(a[3]) >= last) return;
+      box.appendChild(ask(a[0], a[1] + (last < Infinity ? ", on " + android(last) + " and older" : "")));
+      shown.set(a[0], last);
       rest = rest.filter(function(p){ return mine.indexOf(p) < 0; });
     });
-    if (!list.length) box.appendChild(note("This app doesn’t list anything."));
+    if (!list.length) box.appendChild(note(piece ? "This piece doesn’t list anything. Look in the main one." : "This app doesn’t list anything."));
     if (rest.length){
       var more = el("details", "fx-more"), names = el("ul", "fx-list");
-      more.appendChild(el("summary", "", shown.length ? "Plus " + rest.length + " more, listed by name." : rest.length + ", listed by name."));
-      rest.slice(0, 500).forEach(function(p){ names.appendChild(el("li", "", p.name)); });
+      more.appendChild(el("summary", "", shown.size ? "Plus " + rest.length + " more, listed by name." : rest.length + ", listed by name."));
+      rest.slice(0, 2000).forEach(function(p){ names.appendChild(el("li", "", p.name)); });
+      if (rest.length > 2000) names.appendChild(el("li", "", "And " + (rest.length - 2000) + " more, not shown here."));
       more.appendChild(names); box.appendChild(more);
     }
     return box;
   }
   function render(f){
     f.title = f.name || f.id || "Android app";
-    var grid = el("div", "cert-grid"), signed = section("Signed by"), version = f.version ? "Version " + f.version + " · " : "";
+    var grid = el("div", "cert-grid"), signed = section("Signed by"), ver = version(f.version);
     signed.id = "signedBy"; signed.appendChild(note("Checking…"));
     dataView.textContent = "";
-    dataView.append(summary(f, version + (f.piece ? "One piece of an Android app" : "Android app")), grid);
-    if (!f.piece) grid.appendChild(permissions(f.permissions));
+    dataView.append(summary(f, ver + (f.piece ? "One piece of an Android app" : "Android app")), grid);
+    grid.appendChild(permissions(f.permissions, f.piece));
     grid.append(signed, section("App",
       kv("Package", f.id),
+      kv("Version", ver === "Version " + f.version + " · " ? "" : f.version),
       kv("Needs", f.piece ? "" : typeof f.minSdk === "string" ? "A test version of Android (" + f.minSdk + ")" : f.minSdk > 1 ? android(f.minSdk) + " or newer" : "Any Android version"),
       kv("File size", size(f.size)),
       kv("Contains", count(f.files, "file", "files") + ", " + size(f.unpacked) + " unpacked"),
-      note(f.piece ? "This app comes in several files. Its name and what it can ask for are in the main one, often called base.apk."
+      note(f.piece ? "This app comes in several files. Its name, and the rest of what it can ask for, are in the main one, often called base.apk."
         : f.pieces ? "This app comes in several files. This is the main one, and it may not install without the others." : "")));
   }
   var NOTE = {
@@ -256,12 +267,18 @@
   function renderSignature(sig){
     var box = section("Signed by");
     box.id = "signedBy";
-    sig.signers.forEach(function(s){
+    // After a maker's key is replaced, newer phones go by one signer and older phones by another.
+    var several = new Set(sig.signers.map(function(s){ return s.from; })).size > 1;
+    sig.signers.forEach(function(s, i){                             // newest first
+      var newer = sig.signers.slice(0, i).filter(function(x){ return x.from > s.from; }).pop();
+      if (several) box.appendChild(kv("Used on", newer ? "Older than " + android(newer.from) : android(s.from) + " and newer"));
       box.append(kv("Name given", s.name || "None"), kv("Fingerprint", s.fingerprint.match(/.{4}/g).join(" "), true));
     });
     if (sig.schemes && sig.schemes.length) box.appendChild(kv("Signing", sig.schemes.join(", ")));
     box.appendChild(note(NOTE[sig.state]));
-    if (sig.loose && sig.state === "unchanged") box.appendChild(note("The signature doesn’t cover a small part of this file. Some makers use that part to count downloads."));
+    if (several) box.appendChild(note("Newer phones see a different signer than older ones. This page didn’t check that the old one approved the new one."));
+    if (sig.old && sig.state === "unchanged") box.appendChild(note("Phones with Android 11 or newer won’t install this app, because it’s signed only in the oldest way."));
+    if (sig.loose && sig.state === "unchanged") box.appendChild(note("The signature doesn’t cover all of this file. Some makers use the rest to count downloads."));
     id("signedBy").replaceWith(box);
   }
 
@@ -287,24 +304,19 @@
     return out.join("\n");
   }
 
-  // Reflect the loaded file's name into the URL (?name=), so a bookmarked or
-  // shared link says what was being viewed. history.replaceState only, and
-  // URLSearchParams does its own percent-encoding — this never touches the
-  // DOM, so it carries no XSS risk on its own. The value becomes untrusted
-  // input again the moment it is read back (see the on-load block near the
-  // bottom of this script), and that path must stay textContent-only.
-  function syncQueryName(name){
-    var url = new URL(location.href);
-    if (name) url.searchParams.set("name", name);
-    else url.searchParams.delete("name");
-    history.replaceState(null, "", url.pathname + url.search + url.hash);
+  // Put the loaded file's name in the address (#name=), so a bookmarked or shared link says
+  // what was being viewed. It goes after the "#" because a browser never sends that part to
+  // the server. The name becomes a stranger's words again the moment it is read back (see the
+  // on-load block near the bottom of this script), and that path must stay textContent-only.
+  function syncLinkName(name){
+    history.replaceState(null, "", location.pathname + location.search + (name ? "#name=" + encodeURIComponent(short(name)) : ""));
   }
 
   function startView(name){
     currentName = name;
     empty.hidden = true; exampleRow.hidden = true;
-    docTitle.textContent = clean(name) || BASE_TITLE;
-    doc.title = name ? clean(name) + " — " + BASE_TITLE : BASE_TITLE;
+    docTitle.textContent = short(name) || BASE_TITLE;
+    doc.title = short(name) ? short(name) + " — " + BASE_TITLE : BASE_TITLE;
     body.classList.add("viewing");
     dataView.hidden = false; dataView.textContent = ""; dataView.scrollTop = 0;
     dataView.focus({ preventScroll: true });
@@ -321,7 +333,7 @@
   }
   async function show(file){
     var mine = ++turn, facts, sig, last = 0;                          // a newer file, or Clear, makes this one stale
-    syncQueryName(file.name);
+    syncLinkName(file.name);
     startView(file.name || "");
     if (!canRead()){ notice("This browser is too old", "It can’t unpack this kind of file. Update it, or try another browser."); return; }
     try { facts = await APKCORE.open(file); }
@@ -343,20 +355,20 @@
   }
   function showExample(){
     turn++;
-    syncQueryName("");
+    syncLinkName("");
     startView("Example");
     render(EXAMPLE.facts); setBadge(EXAMPLE.signature.state); renderSignature(EXAMPLE.signature);
     dataView.prepend(el("p", "fx-example", "This is a made-up example. There is no such app."));
   }
   function readFile(file){
     if (!file) return;
-    if (!isAccepted(file.name)){ if (!familyRoute(file)) toast("“" + clean(file.name) + "” isn’t an APK file"); return; }
+    if (!isAccepted(file.name)){ if (!familyRoute(file)) toast("“" + short(file.name) + "” isn’t an APK file"); return; }
     show(file);
   }
   function clearAll(){
     var viewing = body.classList.contains("viewing");
     turn++; currentName = "";
-    syncQueryName("");
+    syncLinkName("");
     dataView.hidden = true; dataView.textContent = "";
     empty.hidden = false; exampleRow.hidden = false;
     docTitle.textContent = BASE_TITLE; doc.title = BASE_TITLE;
@@ -489,7 +501,7 @@
     var t = FAMILY[key];
     // FSI…PDI bidi-isolate the untrusted name so U+202E-style overrides
     // can't visually reorder the sentence.
-    id("routeMsg").textContent = "“\u2068" + file.name + "\u2069” looks like " + t.kind + " — it belongs to " + t.label + ".";
+    id("routeMsg").textContent = "“\u2068" + short(file.name) + "\u2069” looks like " + t.kind + " — it belongs to " + t.label + ".";
     id("routeGo").textContent = "Open " + t.domain + " ↗";
     id("routeSub").textContent = "Your file stays on this device — nothing is uploaded.";
     id("routeGo").disabled = false;
@@ -518,7 +530,7 @@
     if (!routeFile || id("routeGo").disabled) return;               // no double-fire
     cancelHandoff();
     var t = FAMILY[routeKey], origin = "https://" + t.domain, file = routeFile;
-    var w = window.open(origin + "/#fvh=" + encodeURIComponent(file.name));
+    var w = window.open(origin + "/#fvh=" + encodeURIComponent(short(file.name)));
     if (!w){ id("routeSub").textContent = "Couldn’t open the tab — allow pop-ups for this site and try again."; return; }
     id("routeGo").disabled = true;
     var h = {};
@@ -547,16 +559,18 @@
       e.source.postMessage({ type:"fv-ack" }, e.origin);      // ack = received and handed to the loader
     }
   });
-  var fvh = /[#&]fvh=([^&]*)/.exec(location.hash);
-  if (fvh){
-    var fvhName = fvh[1];                                   // ⚠️ stranger-controlled — textContent only
-    try { fvhName = decodeURIComponent(fvhName); } catch (_) { /* malformed %-escape: keep the raw value */ }  // malformed %-escapes must not abort the receiver
+  function fromLink(key){                                      // ⚠️ stranger-controlled — textContent only
+    var m = new RegExp("[#&]" + key + "=([^&]*)").exec(location.hash);
+    try { return m && short(decodeURIComponent(m[1])); } catch (_) { return ""; }  // a malformed %-escape must not abort the receiver
+  }
+  var fvhName = fromLink("fvh");
+  if (fvhName != null){
     history.replaceState(null, "", location.pathname + location.search);  // always clear, opener or not
     if (window.opener){
       try { window.opener.postMessage({ type:"fv-ready" }, "*"); } catch(_){ /* opener may be cross-origin */ }
       window.opener = null;    // sever the reverse-navigation channel once the ping is out
       var fvhSub = doc.querySelector(".empty-sub");           // "Receiving …" while the hand-off is pending
-      if (fvhSub){
+      if (fvhSub && fvhName){
         var fvhSubPrev = fvhSub.textContent;
         fvhSub.textContent = "Receiving “\u2068" + fvhName + "\u2069”…";
         setTimeout(function(){ fvhSub.textContent = fvhSubPrev; }, 10000);
@@ -565,20 +579,20 @@
   }
 
   // A bookmarked or shared link can carry the name of the file last viewed
-  // (?name=, set by syncQueryName above). No content is ever recoverable
+  // (#name=, set by syncLinkName above). No content is ever recoverable
   // from a name alone -- this only labels the empty state, and it never
   // fetches or renders anything on the strength of it. Skipped when an
   // #fvh hand-off is already customizing the same element.
-  if (!fvh && !currentName){
-    var qName = new URLSearchParams(location.search).get("name");
-    if (qName){
+  if (fvhName == null && !currentName){
+    var linkName = fromLink("name");
+    if (linkName){
       var lastSub = doc.querySelector(".empty-sub");
       if (lastSub){
         // Display-only, and it must stay that way: this string is read
         // straight from the URL, so it is exactly as stranger-controlled as
         // fvhName above. No fact is asserted about whether anyone actually
         // viewed it -- only that the link names it.
-        lastSub.textContent = "This link was shared for “⁨" + qName + "⁩”.";
+        lastSub.textContent = "This link was shared for “⁨" + linkName + "⁩”.";
       }
     }
   }

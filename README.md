@@ -20,7 +20,7 @@ accounts and no uploads. Everything runs locally in your browser.
 - **Signer**: the name given and the full SHA-256 fingerprint, to compare with the one the
   maker publishes.
 - **The app itself**: name, icon, version, package, the Android version it needs, and size.
-- **Split apps**: a piece of an app says that it's a piece.
+- **Split apps**: a piece of an app says that it's a piece, and what it can ask for itself.
 - **Built-in example**, made up for the page. There's no sample file to download.
 - **No build and no dependencies.** It works offline, even from `file://`.
 - **Private page counts**: self-hosted, cookieless [Plausible](https://plausible.io/). It never
@@ -52,12 +52,23 @@ page puts text from a file on the screen only as text, and the content security 
 Every size, count, and depth in a file is checked against a limit before it's used. A file that
 goes past one gets a sentence that says it can't be shown.
 
+A file can be built so that Android reads it one way and a page like this another, to hide
+something. When a file is odd in a way like that, the page says it can't read it or couldn't check
+it. [`test/disagree.test.mjs`](test/disagree.test.mjs) holds the tricks we know of.
+
+The address keeps the name of the file you opened, after a `#`, where browsers don't send it to
+any server.
+
 ## What it can't tell you
 
 - A signature says who signed a file and that it's unchanged. It doesn't say what the app does.
 - Anyone can put any name in an Android certificate. Compare the fingerprint.
-- A key that was replaced (rotated) is shown with the old one. The page checks both
-  signatures but not the record that links the two keys.
+- A key that was replaced (rotated) is shown with the old one, and which phones go by each. The
+  page checks both signatures but not the record that links the two keys.
+- A v1 signature beside a newer one isn't checked, and the page says so. Only phones older than
+  Android 7 use it.
+- Android adds a few permissions by itself to apps made for old versions, such as call history
+  for an app from before Android 4.1 that asks for contacts. The page lists what the app asks for.
 - Google's source stamp, v4 signatures (a separate file), `.apks`, `.xapk`, and `.aab` files
   aren't read.
 
