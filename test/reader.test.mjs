@@ -115,7 +115,7 @@ test("a different key over the same certificate shows as changed", async () => {
 });
 
 test("text that tries to hide or hurt is cleaned", async () => {
-  const a = await open(only(manifest({ versionName: "1.0\u202egpj.\u0000\n2" }, el("application", { label: "a\u200bb\u2066<img src=x onerror=alert(1)>" + "x".repeat(9000) }))));
+  const a = await open(only(manifest({ versionName: "1.0\u202egpj.\u0001\n2" }, el("application", { label: "a\u200bb\u2066<img src=x onerror=alert(1)>" + "x".repeat(9000) }))));
   assert.doesNotMatch(a.name + a.version, /[\p{Cc}\u200b-\u200f\u202a-\u202e\u2066-\u2069]/u);
   assert.ok(a.name.length <= 300 && a.name.includes("<img"), "kept as plain text");
   assert.equal((await open(only(manifest({ versionName: "a\ud83d" }), { wide: true }))).version.isWellFormed(), true, "half a letter");
@@ -128,9 +128,10 @@ test("ZIP bombs stop at the limit", async () => {
   const huge = zlib.deflateRawSync(Buffer.alloc(200 << 20), { level: 9 });
   for (const size of [100, 200 << 20, 0xffffffff]) await assert.rejects(open(zip([["AndroidManifest.xml", Buffer.alloc(9), { packed: huge, size }]])), (e) => !!e.say, "manifest " + size);
   await assert.rejects(open(zip([["AndroidManifest.xml", Buffer.concat([xml(manifest()), Buffer.alloc(5 << 20)])]])), (e) => !!e.say, "a good one with 5 MB behind it");
-  // a bomb as the text table or the icon costs only the name or the icon
-  const parts = app().map(([n, d, o]) => n === "resources.arsc" ? [n, Buffer.alloc(9), { packed: huge, size: 5 }] : [n, d, o]);
-  assert.equal((await open(zip(parts))).id, "example.test.app");
+  const swap = (name, size) => zip(app().map(([n, d, o]) => n === name ? [n, Buffer.alloc(9), { packed: huge, size }] : [n, d, o]));
+  await assert.rejects(open(swap("resources.arsc", 200 << 20)), (e) => !!e.say, "the resource table");
+  const a = await open(swap("res/icon.xml", 200 << 20));
+  assert.deepEqual([a.id, a.icon], ["example.test.app", ""], "the icon costs only the icon");
   // each file under the limit, all of them together over it
   const many = signV1([...app(), ["a", Buffer.alloc(1)]], rsa), z = Array.from({ length: 12 }, (_, i) => ["bomb" + i, Buffer.alloc(1), { packed: huge, size: 200 << 20 }]);
   assert.notEqual(await calm(zip([...many, ...z])), "unchanged");

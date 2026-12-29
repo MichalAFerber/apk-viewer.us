@@ -5,8 +5,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
+import zlib from "node:zlib";
 import { person, fingerprint } from "./der.mjs";
-import { ASKS, app, el, manifest, ref, signBlock, signV1, table, xml, zip } from "./build-apk.mjs";
+import { ASKS, app, color, el, manifest, ref, signBlock, signV1, table, xml, zip } from "./build-apk.mjs";
 
 for (const f of ["sign-core.js", "apk-core.js"]) vm.runInThisContext(fs.readFileSync(new URL("../" + f, import.meta.url), "utf8"), { filename: f });
 const { APKCORE } = globalThis;
@@ -46,24 +47,24 @@ test("the manifest: sizes that disagree, and parts that never end", async () => 
   await damaged(pack(manifest(), { second: manifest({}, CAMERA) }), "a second app behind the first");
 });
 test("package and split go by name, and nothing may be said twice", async () => {
-  const a = await open(pack(el("manifest", { "-package@0x01010003": "a.b", "-split@0x01010024": "config.xhdpi" }, CAMERA)));
-  assert.deepEqual([a.id, a.piece, a.permissions.length], ["a.b", "config.xhdpi", 1], "a number on them changes nothing");
+  await damaged(pack(el("manifest", { "-package@0x01010600": "a.b" }, CAMERA)), "a package with a number");
   await damaged(pack(el("manifest", [["-package", "a.b"], ["-package", "c.d"]])), "two packages");
   await damaged(pack(el("manifest", { ...base, "-split": { type: 3, value: "config.en", raw: "" } }, CAMERA)), "a split with two texts");
   await damaged(pack(el("manifest", {}, CAMERA)), "no package");
+  await damaged(pack(el("manifest", { "-package": { type: 3, value: "a.b" } }, CAMERA)), "a package without its second copy, which Android reads as none");
   await damaged(pack(manifest({}, el("uses-permission", [["name", "a.permission.X"], ["name", "android.permission.CAMERA"]]))), "two names");
   await damaged(pack(manifest({}, el("uses-permission"))), "a permission without a name");
   // Android looks for numbers in rising order, so it would miss the limit written here
   await damaged(pack(manifest({}, el("uses-permission", [["name", "android.permission.CAMERA"], ["-x@0x01010600", 1], ["maxSdkVersion", 28]])), { unsorted: true }), "out of order");
 });
 test("a limit to older phones that Android doesn't take as one", async () => {
-  for (const x of [0, 99, 28.5, { type: 3, value: "28" }, { type: 0x10, value: -1 }]) assert.deepEqual(await limits({ maxSdkVersion: x }), [{ name: "android.permission.CAMERA", maxSdk: null }], JSON.stringify(x));
+  for (const x of [0, 99, 28.5, { type: 3, value: "28", raw: "28" }, { type: 0x10, value: -1 }]) assert.deepEqual(await limits({ maxSdkVersion: x }), [{ name: "android.permission.CAMERA", maxSdk: null }], JSON.stringify(x));
   assert.equal((await limits({ maxSdkVersion: 22 }, { maxSdkVersion: 33 }))[0].maxSdk, 33, "each line counts by itself");
   assert.equal((await limits({ maxSdkVersion: 33 }, { maxSdkVersion: 22 }))[0].maxSdk, 33);
   assert.equal((await limits({}, { maxSdkVersion: 22 }))[0].maxSdk, null);
 });
 test("a manifest with more than 5,000 numbered names is read to the end", async () => {
-  const many = Array.from({ length: 5001 }, (_, i) => ["j@" + (0x02000000 + i), 1]);
+  const many = Array.from({ length: 5001 }, (_, i) => ["j@" + (0x01020000 + i), 1]);
   const a = await open(pack(el("manifest", [["-package", "a.b"], ...many], CAMERA), { blank: true }));
   assert.deepEqual(a.permissions, [{ name: "android.permission.CAMERA", maxSdk: null }]);
 });
@@ -118,7 +119,7 @@ test("v1: a file whose name differs by a byte that isn't shown", async () => {
 test("v1: sizes and checksums that lie", async () => {
   const lie = (name, o) => state(zip(signed.map(([n, d, was]) => [n, d, n === name ? { ...was, ...o } : was])));
   assert.equal(await lie("classes.dex", { size: 5 }), "changed", "packed");
-  assert.equal(await lie("resources.arsc", { size: 5 }), "changed", "not packed");
+  assert.equal(await lie("classes.dex", { store: true, size: 5 }), "changed", "not packed");
   assert.equal(await lie("classes.dex", { crc: 5 }), "changed", "checksum");
   // the same facts stand once more in front of the file: how it's packed, its checksum, and its sizes
   for (const place of [8, 14, 18, 22]) { const b = zip(signed); b[b.indexOf("classes.dex") - 30 + place] ^= 1; assert.equal(await state(b), "changed", "in front, at " + place); }
@@ -172,4 +173,142 @@ test("data hidden in the padding of a signing block", async () => {
 test("two signers for two ages of phone, newest first", async () => {
   const s = await check(signBlock(plain, [["v2", rsa], ["v3", rsa], ["v3.1", ec, { sdk: 33 }]]));
   assert.deepEqual(s.signers.map((x) => [x.fingerprint, x.from]), [[fingerprint(ec), 33], [fingerprint(rsa), 28]]);
+});
+
+// ---------- Only the form that real build tools write ----------
+const SMS = el("uses-permission", { name: "android.permission.READ_SMS" });
+const poke = (tree, opts, f) => { const m = xml(tree, opts); f(m); return zip([["AndroidManifest.xml", m]]); };
+const TEXTS = 36, places = (m) => m.readUInt32LE(8 + 8);            // where the list of places starts, and how many there are
+
+test("the manifest: a zero inside a text", async () => {
+  // Android stops reading at a zero, so to it these are uses-permission and READ_SMS
+  for (const wide of [false, true]) {
+    await damaged(pack(manifest({}, el("uses-permission\0x", { name: "android.permission.READ_SMS" })), { wide }), "in a tag");
+    await damaged(pack(manifest({}, el("uses-permission", { name: "android.permission.READ_SMS\0.x" })), { wide }), "in a permission");
+  }
+});
+test("the manifest: a text table with gaps, overlaps, odd places, or something behind it", async () => {
+  for (const wide of [false, true]) {
+    await damaged(poke(manifest({}, SMS), { wide }, (m) => m.writeUInt32LE(m.readUInt32LE(TEXTS + 4) + 1, TEXTS + 4)), "an odd place, which Android rounds down");
+    await damaged(poke(manifest({}, SMS), { wide }, (m) => m.writeUInt32LE(0, TEXTS + 4 * (places(m) - 1))), "two texts in one place");
+    await damaged(poke(manifest({}, SMS), { wide }, (m) => { m[TEXTS + places(m) * 4 - 28 + 28 + (m.readUInt32LE(12) - 28 - places(m) * 4) - 1] = 65; }), "something in the padding");
+  }
+  await damaged(poke(manifest({}, SMS), {}, (m) => m.writeUInt32LE(1, 8 + 12)), "a style");
+  await damaged(poke(manifest({}, SMS), {}, (m) => m.writeUInt32LE(0x101, 8 + 16)), "a flag");
+});
+test("the manifest: a part or a name of a kind that tools don't write", async () => {
+  await damaged(pack(manifest({}, SMS), { front: () => [u32(0x00100104, 28, 1, -1, 0, 8, 0)] }), "loose text");
+  await damaged(pack(manifest({}, SMS), { front: () => [u32(0x00080777, 8)] }), "an unknown kind");
+  await damaged(pack(manifest({}, el("uses-permission", { "~name@0x01010003": "android.permission.READ_SMS" }))), "a namespace that doesn't exist");
+  await damaged(pack(manifest({}, el("uses-permission", { "-name@0x01010003": "android.permission.READ_SMS" }))), "Android's number without Android's namespace");
+});
+test("the manifest: a permission or an app in the wrong place", async () => {
+  // Android looks inside some elements for more of the manifest, and which ones depends on its version
+  for (const tag of ["supports-screens", "uses-configuration", "uses-feature", "adopt-permissions", "queries", "application", "x"]) {
+    await damaged(pack(manifest({}, el(tag, {}, SMS))), "in " + tag);
+    await damaged(pack(manifest({}, el(tag, {}, el("application", { label: "Other" })))), "an app in " + tag);
+    await damaged(pack(manifest({}, el(tag, {}, el("uses-sdk", { minSdkVersion: 30 })))), "the versions in " + tag);
+  }
+  await damaged(pack(manifest({}, el("application", { "-package": "c.d" }))), "a second package");
+  await damaged(pack(manifest({}, el("manifest", base))), "a second manifest");
+  await damaged(pack(manifest({}, el("uses-permission-sdk-99", { name: "android.permission.READ_SMS" }))), "a kind of request we don't know");
+});
+test("a permission named in a place we don't know means the list may be incomplete", async () => {
+  const says = async (...kids) => (await open(pack(manifest({}, ...kids)))).complete;
+  assert.equal(await says(CAMERA, el("application", {}, el("service", { permission: "android.permission.BIND_JOB_SERVICE" }), el("receiver", { "readPermission@0x01010007": "android.permission.DUMP" }))), true, "asked for, or guarding a part of the app");
+  assert.equal(await says(el("permission", { name: "android.permission.OWN" })), true, "defined here");
+  assert.equal(await says(el("application", {}, el("meta-data", { name: "android.permission.INTERNET.mode" }))), true, "longer than any permission");
+  assert.equal(await says(el("ask-for", { name: "android.permission.READ_SMS" })), false, "in an unknown element");
+  assert.equal(await says(el("application", {}, el("meta-data", { value: "com.android.voicemail.permission.ADD_VOICEMAIL" }))), false, "in a value");
+  assert.equal(await says(el("application", {}, el("meta-data", { "x@0x01010777": "android.permission.health.READ_STEPS" }))), false, "under an unknown number");
+  assert.equal(await says(el("application", { "-uses-permission": "x" })), false, "a tag's name, used as another kind of text");
+});
+test("the resource table can't change what a permission means", async () => {
+  const swap = (e) => /^This app can change what its own permissions mean/.test(e.say);
+  // a part that gives an attribute a new number, in a package that says it is Android itself
+  const alias = u32(0x000c0206, 20, 1, 0x01010777, 0x01010003), types = [["string", [{ values: ["x"] }]]];
+  const make = (o) => zip([["AndroidManifest.xml", xml(manifest({}, CAMERA))], ["resources.arsc", table(types, o)]]);
+  await assert.rejects(open(make({ number: 1, more: [alias] })), swap, "both");
+  await assert.rejects(open(make({ number: 1 })), swap, "Android's own number");
+  await assert.rejects(open(make({ more: [alias] })), swap, "a new number for an attribute");
+  await assert.rejects(open(make({ more: [u32(0x00080999, 8)] })), (e) => /name and pictures is damaged/.test(e.say), "an unknown part");
+  const cut = zip([["AndroidManifest.xml", xml(manifest({}, CAMERA))], ["resources.arsc", table(types).subarray(0, 200)]]);
+  await assert.rejects(open(cut), (e) => /name and pictures is damaged/.test(e.say), "cut short");
+});
+test("powers that aren't permissions", async () => {
+  const powers = async (target, app, ...kids) => (await open(zip([["AndroidManifest.xml", xml(el("manifest", base, el("uses-sdk", { targetSdkVersion: target }), el("application", app, ...kids)))], ["resources.arsc", table([["string", [{ values: ["android.permission.BIND_VPN_SERVICE"] }]]])]]))).powers;
+  const all = ["BIND_ACCESSIBILITY_SERVICE", "BIND_DEVICE_ADMIN", "BIND_NOTIFICATION_LISTENER_SERVICE", "BIND_VPN_SERVICE", "BIND_INPUT_METHOD"];
+  assert.deepEqual(await powers(34, {}, ...all.map((p) => el(p === "BIND_DEVICE_ADMIN" ? "receiver" : "service", { permission: "android.permission." + p }))), all);
+  assert.deepEqual(await powers(34, { permission: "android.permission.BIND_ACCESSIBILITY_SERVICE" }, el("service")), ["BIND_ACCESSIBILITY_SERVICE"], "from the whole app");
+  assert.deepEqual(await powers(34, { permission: "android.permission.BIND_ACCESSIBILITY_SERVICE" }, el("service", { permission: "" })), [], "unless the part says otherwise");
+  assert.deepEqual(await powers(34, {}, el("service", { permission: ref(0x7f010000) })), ["BIND_VPN_SERVICE"], "written in the resource table");
+  assert.deepEqual(await powers(22, {}, el("receiver", {}, el("meta-data", { name: "android.app.device_admin" }))), ["BIND_DEVICE_ADMIN"], "without a guard, as old phones allowed");
+  assert.deepEqual(await powers(34, {}, el("activity", { permission: "android.permission.BIND_VPN_SERVICE" }), el("service", { permission: "android.permission.BIND_JOB_SERVICE" }), el("receiver")), []);
+});
+
+test("every phone must find exactly one signer", async () => {
+  const at = (...blocks) => state(signBlock(plain, blocks));
+  assert.equal(await at(["v3.1", ec, { sdk: 33 }]), "changed", "v3.1 without v3");
+  assert.equal(await at(["v2", rsa], ["v3", rsa, { sdk: 34 }]), "changed", "nobody for the phones between");
+  assert.equal(await at(["v2", rsa], ["v3", rsa, { sdk: [28, 30] }]), "changed", "nobody for newer phones");
+  assert.equal(await at(["v3", rsa, { others: [[ec, {}]] }]), "changed", "two for the same phones");
+  assert.equal(await at(["v3", rsa, { sdk: [28, 30], others: [[ec, { sdk: 30 }]] }]), "changed", "two for one of them");
+  assert.equal(await at(["v3", rsa, { sdk: [28, 30], others: [[ec, { sdk: 31 }]] }]), "unchanged", "one after the other");
+  assert.equal(await at(["v3", rsa, { sdk: [24, 32] }], ["v3.1", ec, { sdk: 33 }]), "unchanged", "as Signal does it");
+  assert.equal(await at(["v3", rsa, { sdk: [24, 31] }], ["v3.1", ec, { sdk: 33 }]), "changed", "nobody for Android 12L");
+});
+test("a second signature by the same key that doesn't match", async () => {
+  assert.equal(await state(signBlock(plain, [["v2", rsa, { also: 0x0421, twice: true }]])), "unchanged", "as many real apps have");
+  assert.equal(await state(signBlock(plain, [["v2", rsa, { also: 0x0421, broken: true }]])), "changed");
+  assert.equal(await state(signBlock(plain, [["v2", rsa, { also: 0x0777, broken: true }]])), "unchecked", "of a kind we don't know");
+  assert.equal(await state(signBlock(plain, [["v2", rsa, { how: "verity" }]])), "unchecked", "and nothing else");
+});
+test("the same signing block twice", async () => {
+  const both = (who) => {
+    const b = signBlock(plain, [["v3.1", who, { sdk: 33 }]]), at = b.indexOf(u32(0x1b93ad61)), block = b.subarray(at + 4, at + b.readUInt32LE(at - 8));
+    return state(signBlock(plain, [["v3", rsa], ["v3.1", rsa, { sdk: 33 }]], [[0x1b93ad61, block]]));
+  };
+  assert.equal(await both(rsa), "unchanged", "an exact copy, as WhatsApp has");
+  assert.equal(await both(ec), "unchecked", "two that differ");
+});
+test("v1: a flag that differs in front of the file", async () => {
+  // Android goes by the flag in front, and then looks for the sizes behind the file
+  assert.equal(await state(zip(signed.map(([n, d, o]) => [n, d, n === "classes.dex" ? { ...o, flag: true } : o]))), "changed");
+  await damaged(zip([["AndroidManifest.xml", xml(manifest({}, CAMERA)), { flag: true }]]), "the manifest itself");
+});
+test("anything a signature doesn't cover is mentioned", async () => {
+  const see = async (b) => { const s = await check(b); return [s.state, s.loose]; }, with1 = (o) => zip(signed.map(([n, d, was]) => [n, d, n === "classes.dex" ? { ...was, ...o } : was]));
+  assert.deepEqual(await see(with1({ extra: Buffer.alloc(3000) })), ["unchanged", false], "zeros that line a file up");
+  assert.deepEqual(await see(with1({ extra: Buffer.alloc(3000, 65) })), ["unchanged", true], "in front of a file");
+  assert.deepEqual(await see(with1({ beside: Buffer.alloc(3000, 65) })), ["unchanged", true], "in the list");
+  assert.deepEqual(await see(with1({ remark: "hidden" })), ["unchanged", true], "a comment on a file");
+  assert.deepEqual(await see(zip([...signed, ["META-INF/MORE.SF", Buffer.alloc(3000, 65)]])), ["unchanged", true], "a list nobody signed");
+  assert.deepEqual(await see(signBlock(plain, [["v2", rsa, { behind: Buffer.alloc(3000, 65) }]])), ["unchanged", true], "behind the signers");
+  assert.deepEqual(await see(signBlock(plain, [["v2", rsa]], [[0x504b4453, Buffer.alloc(18000, 65)]])), ["unchanged", false], "the list of building blocks that Android's tools add");
+  assert.deepEqual(await see(signBlock(plain, [["v2", rsa]], [[0x504b4453, Buffer.alloc(3 << 20, 65)]])), ["unchanged", true], "and 3 MB under its number");
+});
+test("a certificate whose own maker says it was changed", async () => {
+  const ca = person("Example CA"), ours = person("Example Maker", { issuer: ca }), alter = Buffer.from(ours.cert);
+  alter.write("Another Name!", alter.lastIndexOf("Example Maker"));
+  const see = (cert) => state(signBlock(plain, [["v2", { ...ours, cert }]]));
+  assert.equal(await see(ours.cert), "unchanged");
+  assert.equal(await see(alter), "unchanged", "without its maker beside it, there is no telling");
+  const v1 = (who, bag) => zip(signV1(app(), who, { bag }));
+  assert.deepEqual([await state(v1(ours, [ca.cert])), await state(v1({ ...ours, cert: alter }, [ca.cert]))], ["unchanged", "changed"]);
+});
+test("an icon's parts cost what it takes to read them", async () => {
+  // 4 MB of packed nothing in front of a small drawing, used 60 times over
+  const leaf = xml(el("vector", { viewportWidth: 24, viewportHeight: 24 }, el("path", { fillColor: color(-1), pathData: "M1 1L9 9" })));
+  const nothing = Buffer.concat([Buffer.alloc(5 * 800000, Buffer.from([0, 0, 0, 255, 255])), zlib.deflateRawSync(leaf)]);
+  const tree = manifest({}, el("application", { label: "Icon", icon: "res/a.xml" })), real = globalThis.DecompressionStream;
+  let read = 0;
+  globalThis.DecompressionStream = class extends real { constructor(x) { super(x); read++; } };
+  try {
+    const a = await open(zip([["AndroidManifest.xml", xml(tree)], ["res/a.xml", xml(el("layer-list", {}, ...Array.from({ length: 60 }, () => el("item", { drawable: "res/b.xml" }))))], ["res/b.xml", leaf, { packed: nothing }]]));
+    assert.deepEqual([a.name, a.icon], ["Icon", ""]);
+    assert.ok(read < 15, "unpacked " + read + " times");
+  } finally { globalThis.DecompressionStream = real; }
+  // and it can be stopped, for a newer file or Clear
+  let asked = 0;
+  await assert.rejects(APKCORE.open(new Blob([plain]), () => { asked++; throw new Error("stop"); }), (e) => !!asked && !!e);
 });

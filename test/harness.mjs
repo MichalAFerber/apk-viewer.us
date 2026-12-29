@@ -75,7 +75,10 @@ const LIMITS = zip([["AndroidManifest.xml", xml(manifest({ versionName: "Checked
 const ROTATED = signBlock(zip(app({ tree: manifest({ versionName: "v2.0-beta3 (77)" }) })), [["v2", maker], ["v3", maker], ["v3.1", newer, { sdk: 33 }]], [[0x71777777, Buffer.from("channel")]]);
 const OLD = zip(signV1(app({ tree: el("manifest", { "-package": "a.b" }, el("uses-sdk", { targetSdkVersion: 34 })) }), maker));
 const SLOW = zip(signV1(app({ more: [["big", Buffer.alloc(400 << 20)]] }), maker));
-const FILES = { slow: SLOW, piece: PIECE, limits: LIMITS, rotated: ROTATED, old: OLD, signed: SIGNED, changed: CHANGED, unsigned: zip(app()), rude: RUDE, broken: Buffer.from("not an app") };
+const POWERS = zip([["AndroidManifest.xml", xml(manifest({}, el("application", {}, ...["ACCESSIBILITY_SERVICE", "DEVICE_ADMIN", "NOTIFICATION_LISTENER_SERVICE", "VPN_SERVICE", "INPUT_METHOD"].map((p) => el("service", { permission: P + "BIND_" + p })))))]]);
+const HIDES = zip([["AndroidManifest.xml", xml(manifest({}, el("ask-for", { name: P + "READ_SMS" })))]]), NONE = zip([["AndroidManifest.xml", xml(manifest())]]);
+const NESTED = zip([["AndroidManifest.xml", xml(manifest({}, el("supports-screens", {}, ...asks([P + "READ_SMS"]))))]]);
+const FILES = { powers: POWERS, hides: HIDES, none: NONE, nested: NESTED, slow: SLOW, piece: PIECE, limits: LIMITS, rotated: ROTATED, old: OLD, signed: SIGNED, changed: CHANGED, unsigned: zip(app()), rude: RUDE, broken: Buffer.from("not an app") };
 const EXT = ".apk";
 const FACTS = [/Test App 🌱/, /Version 1\.2\.3 · Android app/, /Camera\s*Take pictures and video/, /Notifications\s*Send you notifications/, /Plus 1 more, listed by name\./,
   /Name given\s*Example Maker/, new RegExp(fingerprint(maker).match(/.{4}/g).join(" ")), /Signing\s*v2, v3/, /Package\s*example\.test\.app/, /Needs\s*Android 8 or newer/, /Contains\s*7 files/];
@@ -130,7 +133,7 @@ check("load: the address says #name=signed" + EXT, (await link(page)) === "#name
 asked.length = 0;
 await page.reload({ waitUntil: "load" });
 check("a reload sends no file name", asked.length > 3 && !asked.some((r) => /signed/.test(r.url)), asked.map((r) => r.url).join(" "));
-check("after a reload, the start page names the file", (await page.textContent(".empty-sub")).includes("shared for “\u2068signed" + EXT + "\u2069”."));
+check("after a reload, the start page says the link was for a file, and not which", /^This link was shared for a file\./.test(await page.textContent(".empty-sub")));
 await choose(page, "signed");
 await page.click("#btnClear");
 check("clear: the name is gone from the address", (await link(page)) === "", await link(page));
@@ -143,14 +146,14 @@ const p4 = await browser.newContext().then((c) => c.newPage());
 hook(p4);
 await p4.goto(`http://localhost:${PORT}/#name=${encodeURIComponent(HOSTILE)}`, { waitUntil: "load", timeout: 30000 });
 const sub = await p4.textContent(".empty-sub");
-check("a link's name is text, cleaned, and short", /shared for/.test(sub) && tame(sub) && await p4.evaluate(() => !document.querySelector(".empty-sub img")), sub);
+check("a link's name is never shown", sub === "This link was shared for a file. The file isn’t in the link, so open your own copy." && !/infected/.test(await p4.evaluate(() => document.documentElement.outerHTML)), sub);
 const [p5] = await Promise.all([p4.waitForEvent("popup"), p4.evaluate((n) => { window.open("/#fvh=" + encodeURIComponent(n)); }, HOSTILE)]);
 await p5.waitForLoadState();
 const receiving = await p5.textContent(".empty-sub");
-check("a name handed over by another viewer is, too", /^Receiving/.test(receiving) && tame(receiving), receiving);
+check("nor is a name handed over by another viewer", receiving === "Receiving a file…", receiving);
 await p4.setInputFiles("#fileInput", { name: HOSTILE + ".docx", mimeType: "", buffer: Buffer.from("x") });
 const offer = await p4.textContent("#routeMsg");
-check("and so is a file's name in the offer", /belongs to/.test(offer) && tame(offer), offer);
+check("a file's name in the offer is text, cleaned, and short", /belongs to/.test(offer) && tame(offer), offer);
 await p4.goto(`http://localhost:${PORT}/#name=%E0%A4%A&fvh=%`, { waitUntil: "load" });
 await p4.reload({ waitUntil: "load" });
 check("a broken link changes nothing", !/shared for|Receiving/.test(await p4.textContent(".empty-sub")));
@@ -181,6 +184,15 @@ check("Copy copies the details", FACTS.slice(0, 2).every((r) => r.test(copied)) 
 await choose(pf, "piece");
 let text = await words(pf);
 check("a piece of an app shows what it can ask for", /One piece of an Android app/.test(text) && /Read text messages/.test(text), text);
+await choose(pf, "powers"); text = await words(pf);
+for (const want of [/Accessibility\s*See your screen and tap for you, if you turn it on/, /Device admin\s*Lock or erase the phone, if you turn it on/, /Read notifications\s*Read every notification, if you turn it on/,
+  /VPN\s*Send all your internet traffic through itself, if you turn it on/, /Keyboard\s*See what you type with it, if you turn it on/]) check("a power that isn't a permission shows " + want, want.test(text) && !/found no requests/.test(text), text);
+await choose(pf, "hides"); text = await words(pf);
+check("a permission in an unknown place: the list may not be complete", /names permissions in a place this page doesn’t know, so this list may not be complete/.test(text), text);
+await choose(pf, "none"); text = await words(pf);
+check("nothing found is only what this page found", /This page found no requests in this file\./.test(text) && !/may not be complete/.test(text), text);
+await choose(pf, "nested"); text = await words(pf);
+check("a manifest that tools don't write is refused", /damaged or built in an unusual way/.test(text) && !/requests/.test(text), text);
 await choose(pf, "limits"); text = await words(pf);
 check("a request is not hidden by a wider one that covers fewer phones", /Exact location\s*Know exactly where you are, on Android 11 and older/.test(text) && /Rough location\s*Know the area you are in\n/.test(text), text);
 check("a request is not repeated under a wider one", /All files/.test(text) && !/Music/.test(text) && /Plus 1 more/.test(text), text);

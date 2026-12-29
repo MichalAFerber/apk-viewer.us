@@ -15,6 +15,8 @@ accounts and no uploads. Everything runs locally in your browser.
 ## Features
 
 - **Permissions in plain words**: the sensitive ones explained, the rest listed by name.
+- **Bigger powers**: accessibility, device admin, reading notifications, VPN, and keyboards. These
+  aren't permissions, and you turn each one on yourself.
 - **Signature check**: schemes v1, v2, v3, and v3.1. A gray badge means the file is
   unchanged since it was signed. A red one means it was changed after signing.
 - **Signer**: the name given and the full SHA-256 fingerprint, to compare with the one the
@@ -53,13 +55,18 @@ Every size, count, and depth in a file is checked against a limit before it's us
 goes past one gets a sentence that says it can't be shown.
 
 A file can be built so that Android reads it one way and a page like this another, to hide
-something. When a file is odd in a way like that, the page says it can't read it or couldn't check
-it. [`test/disagree.test.mjs`](test/disagree.test.mjs) holds the tricks we know of.
+something. So the page accepts a manifest and a resource table only in the form that real build
+tools write, measured on 442 real apps, and says it can't read any other. If a permission is named
+somewhere the page doesn't expect, it says that its list may not be complete.
+[`test/disagree.test.mjs`](test/disagree.test.mjs) holds the tricks we know of.
 
 The address keeps the name of the file you opened, after a `#`, where browsers don't send it to
-any server.
+any server. Someone who opens such a link is told that it was shared for a file, and not the name.
 
 ## What it can't tell you
+
+These pages read honest files right and refuse odd ones, but someone who works at it may still find
+a way to fool them.
 
 - A signature says who signed a file and that it's unchanged. It doesn't say what the app does.
 - Anyone can put any name in an Android certificate. Compare the fingerprint.
@@ -69,6 +76,8 @@ any server.
   Android 7 use it.
 - Android adds a few permissions by itself to apps made for old versions, such as call history
   for an app from before Android 4.1 that asks for contacts. The page lists what the app asks for.
+- Android's tools add a list of an app's building blocks beside its signature, for Google to read.
+  The signature doesn't cover it, and the page mentions it only if it's unusually big.
 - Google's source stamp, v4 signatures (a separate file), `.apks`, `.xapk`, and `.aab` files
   aren't read.
 

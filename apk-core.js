@@ -6,17 +6,20 @@
    file built to loop or to unpack forever is given up on.
 
    The rule behind the checks: a file can be built so that Android and this page read it
-   differently, to hide something from the page. So anything Android might take another way
-   is refused, or called unchecked. It is never guessed at, and never shown as complete.
+   differently, to hide something from the page. So the manifest and the resource table are
+   accepted only in the one form that real build tools write, measured on 442 real apps, and
+   anything else is refused, or called unchecked. It is never guessed at, and never shown as
+   complete. Before loosening a check, find the real app that needs it.
 
-   APKCORE.open(file)            -> what the app says about itself
+   APKCORE.open(file, tick)      -> what the app says about itself
    APKCORE.signature(app, tick)  -> who signed it, and whether it changed since */
 (function (root) {
   "use strict";
   var C = root.SIGNCORE, need = C.need, view = C.view, read = C.read, clean = C.clean, same = C.same;
   var MB = 1 << 20;
   var CAP = { directory: 32 * MB, manifest: 4 * MB, table: 64 * MB, picture: 4 * MB, side: 2048, block: 32 * MB, v1: 16 * MB,
-    unpacked: 1536 * MB, text: 65536, elements: 50000, depth: 64, signers: 10, work: 40e6, svg: MB, newest: 37 };   // newest: Android 17
+    unpacked: 1536 * MB, text: 65536, elements: 50000, depth: 64, signers: 10, work: 40e6, svg: MB,
+    beside: 65536, extra: 32, newest: 37 };   // beside, extra: bytes a signature doesn't cover, more than any real app has; newest: Android 17
 
   // A sentence the visitor can read. Any other error gets a general one from the page.
   function refuse(sentence){ var e = new Error(sentence); e.say = sentence; throw e; }
@@ -66,7 +69,8 @@
       var nl = v.getUint16(p + 28, true), next = p + 46 + nl + v.getUint16(p + 30, true) + v.getUint16(p + 32, true);
       if (next > size) refuse(odd);
       var e = { name: bytes(c.subarray(p + 46, p + 46 + nl)), flags: v.getUint16(p + 8, true), method: v.getUint16(p + 10, true), crc: v.getUint32(p + 16, true),
-        packed: v.getUint32(p + 20, true), size: v.getUint32(p + 24, true), at: v.getUint32(p + 42, true) };
+        packed: v.getUint32(p + 20, true), size: v.getUint32(p + 24, true), at: v.getUint32(p + 42, true),
+        beside: v.getUint16(p + 30, true), comment: v.getUint16(p + 32, true) };
       if (z.byName.has(e.name)) z.twice.add(e.name); else z.byName.set(e.name, e);
       z.list.push(e); p = next;
     }
@@ -81,7 +85,7 @@
     need(h.getUint16(26, true) === len && bytes(u.subarray(30)) === e.name, "a part has two names");
     need(e.method === 8 || e.packed === e.size, "a part has two sizes");
     // The same facts stand in front of the data, unless they were written after it.
-    need(h.getUint16(8, true) === e.method, "a part is packed two ways");
+    need(h.getUint16(8, true) === e.method && h.getUint16(6, true) === e.flags, "a part is packed two ways");
     need(e.flags & 8 || h.getUint32(14, true) === e.crc && h.getUint32(18, true) === e.packed && h.getUint32(22, true) === e.size, "a part has two sizes");
     var from = e.at + 30 + len + h.getUint16(28, true);
     need(from + e.packed <= z.dir, "a part lies outside the file");
@@ -97,9 +101,13 @@
     parts.forEach(function (u){ out.set(u, p); p += u.length; });
     return out;
   }
-  async function extract(z, name, cap){
+  async function extract(z, name, cap, spend, tick){
     var e = z.byName.get(bytes(new TextEncoder().encode(name)));
-    return e ? unpack(z, e, cap) : null;
+    if (!e) return null;
+    spend(20000 + e.packed);                                         // even a part that unpacks to nothing has to be read
+    var u = await unpack(z, e, cap, tick);
+    spend(u.length);
+    return u;
   }
 
   // ---------- Android's packed XML and resource table ----------
@@ -117,85 +125,115 @@
     }
     return s.replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, "\ufffd");
   }
-  function strings(u, o, spend){
-    var d = view(u), head = d.getUint16(o + 2, true), stop = o + d.getUint32(o + 4, true), n = d.getUint32(o + 8, true);
-    var wide = !(d.getUint32(o + 16, true) & 256), start = o + d.getUint32(o + 20, true), got = new Map();
-    need(head >= 28 && stop <= u.length && o + head + n * 4 <= stop, "bad text table");
+  // A table of texts. Real tools write them one after another from place 0, each with a zero at
+  // the end and none inside, and nothing after the last one but padding. Android would also read
+  // tables with overlaps, gaps, and zeros, and not always the way this page would.
+  function strings(u, o, plain){
+    var d = view(u), stop = o + d.getUint32(o + 4, true), n = d.getUint32(o + 8, true), styles = d.getUint32(o + 12, true), flags = d.getUint32(o + 16, true);
+    var from = o + d.getUint32(o + 20, true), tail = d.getUint32(o + 24, true), at = [], p = from, i, x;
+    need(d.getUint16(o + 2, true) === 28 && (flags === 0 || flags === 256) && !(plain && styles) && !styles === !tail, "bad text table");
+    need(o + 28 + (n + styles) * 4 <= stop && (!n || from === o + 28 + (n + styles) * 4), "bad text table");
+    if (tail) stop = o + tail;
+    // A length takes one unit, or two with the top bit set if it doesn't fit in one.
+    function size(unit){
+      var top = unit === 1 ? 128 : 32768, v = unit === 1 ? u[p] : d.getUint16(p, true);
+      p += unit;
+      if (!(v & top)) return v;
+      v = (v & top - 1) * top * 2 + (unit === 1 ? u[p] : d.getUint16(p, true)); p += unit;
+      need(v >= top, "bad text");
+      return v;
+    }
+    for (i = 0; i < n; i++){
+      need(d.getUint32(o + 28 + i * 4, true) === p - from && p + 3 - !flags <= stop, "texts out of place");
+      var units = size(flags ? 1 : 2), len = flags ? size(1) : units * 2, end = p + len;
+      need(end + (flags ? 1 : 2) <= stop, "bad text");
+      if (flags) x = u.indexOf(0, p);
+      else for (x = p; x < end && d.getUint16(x, true); x += 2);
+      need(x === end && (flags || !d.getUint16(end, true)), "a zero in the wrong place");
+      at.push(p, end, units); p = end + (flags ? 1 : 2);
+    }
+    need(!n || stop - p >= 0 && stop - p < 4, "something behind the texts");
+    for (; n && p < stop; p++) need(!u[p], "something behind the texts");
     return function (i){
       need(i < n, "no such text");
-      if (got.has(i)) return got.get(i);
-      var p = start + d.getUint32(o + head + i * 4, true), s;
-      function size(){ var x = u[p++]; return x & 128 ? (x & 127) << 8 | u[p++] : x; }
-      need(p + 2 <= stop, "bad text");
-      if (wide){
-        var len = d.getUint16(p, true); p += 2;
-        if (len & 0x8000){ len = (len & 0x7fff) * 65536 + d.getUint16(p, true); p += 2; }
-        need(len <= CAP.text && p + len * 2 + 2 <= stop && !d.getUint16(p + len * 2, true), "bad text");
-        s = new TextDecoder("utf-16le", { ignoreBOM: true }).decode(u.subarray(p, p + len * 2));
-      } else {
-        var units = size(), many = size();                           // its length, first as letters and then as bytes
-        need(p + many < stop && !u[p + many], "bad text");
-        s = utf8(u.subarray(p, p + many));
-        need(s.length === units, "bad text");
-      }
-      spend(16 + s.length); got.set(i, s);
+      var b = u.subarray(at[i * 3], at[i * 3 + 1]), s = flags ? utf8(b) : new TextDecoder("utf-16le", { ignoreBOM: true }).decode(b);
+      need(s.length === at[i * 3 + 2], "bad text");
       return s;
     };
   }
   // The attributes this page uses, by Android's own number for each. Android goes by the
   // number and not the name, and finds them only in rising order. A few have no number
   // (package and split), and those it finds by name.
-  var ATTR = { 0x01010001: "label", 0x01010002: "icon", 0x01010003: "name", 0x01010024: "value", 0x01010199: "drawable", 0x0101020c: "minSdkVersion",
+  var ATTR = { 0x01010001: "label", 0x01010002: "icon", 0x01010003: "name", 0x01010006: "permission", 0x01010007: "readPermission", 0x01010008: "writePermission", 0x01010024: "value", 0x01010199: "drawable", 0x0101020c: "minSdkVersion",
     0x0101021c: "versionName", 0x01010270: "targetSdkVersion", 0x01010271: "maxSdkVersion", 0x01010591: "isSplitRequired", 0x0101064e: "requiredSplitTypes" };
   var NUMBERED = new Set(Object.values(ATTR)), NONE = 0xffffffff;
-  function xml(u, spend){
-    var d = view(u), p = 8, text = null, ids = null, top = null, stack = [], count = 0, i;
+  // Packed XML: texts, numbers for attribute names, then the elements. `texts` on the outer
+  // element is every text in the file, used or not. In a manifest (`main`) tools keep to an even
+  // narrower form than in the drawings an icon is made of.
+  function xml(u, spend, main){
+    var d = view(u), p = 8, ids = [], texts = [], top = null, stack = [], opened = 0, count = 0, i;
     need(d.getUint16(0, true) === 3 && d.getUint16(2, true) === 8 && d.getUint32(4, true) === u.length, "not packed XML");
-    while (p < u.length){
-      var type = d.getUint16(p, true), head = d.getUint16(p + 2, true), size = d.getUint32(p + 4, true), end = p + size, b = p + head;
-      need(head >= 8 && size >= head && !(size & 3) && end <= u.length, "a part doesn’t fit");
-      if (type === 1){
-        need(!text && !top, "two text tables");
-        text = strings(u, p, spend);
-      } else if (type === 0x180){
-        need(!ids && !top, "two lists of numbers");
-        spend(size); ids = [];
-        for (i = b; i < end; i += 4) ids.push(d.getUint32(i, true));
-      } else if (type === 0x102){
+    function part(type, head){
+      need(d.getUint16(p, true) === type && d.getUint16(p + 2, true) === head, "a part of an unknown kind");
+      var size = d.getUint32(p + 4, true);
+      need(size >= head && !(size & 3) && p + size <= u.length, "a part doesn’t fit");
+      return size;
+    }
+    var size = part(1, 28), get = strings(u, p, true), n = d.getUint32(p + 8, true);
+    spend(size + n * 16);
+    for (i = 0; i < n; i++) texts.push(get(i));
+    function text(i){ need(i < n, "no such text"); return texts[i]; }
+    p += size;
+    if (main || d.getUint16(p, true) === 0x180){
+      size = part(0x180, 8); spend(size);
+      for (i = p + 8; i < p + size; i += 4) ids.push(d.getUint32(i, true));
+      need(ids.length <= n && new Set(ids).size === ids.length && ids.indexOf(0) < 0, "bad list of numbers");
+      p += size;
+    }
+    for (; p < u.length; p += size){
+      var type = d.getUint16(p, true), b = p + 16;
+      size = part(type, 16);
+      if (type === 0x100){ need((!main || !top) && size === 24, "a part out of place"); opened++; }
+      else if (type === 0x101) need(top && (!main || !stack.length) && size === 24 && opened-- > 0, "a part out of place");
+      else if (type === 0x102){
         need(++count < CAP.elements && stack.length < CAP.depth, "too big");
-        need(text && (!top || stack.length) && b + 20 <= end, "bad element");
-        var el = { tag: text(d.getUint32(b + 4, true)), byId: new Map(), byName: new Map(), own: new Map(), kids: [] };
-        var q = b + d.getUint16(b + 8, true), step = d.getUint16(b + 10, true), n = d.getUint16(b + 12, true), last = 0;
-        need(!n || step >= 20 && q >= b + 20 && q + n * step <= end, "bad element");
-        for (i = 0; i < n; i++, q += step){
+        need((!top || stack.length) && size >= 36 && d.getUint32(b, true) === NONE, "bad element");
+        var el = { tag: text(d.getUint32(b + 4, true)), byId: new Map(), byName: new Map(), own: new Map(), said: [], kids: [] }, last = 0, q = b + 20;
+        need(d.getUint16(b + 8, true) === 20 && d.getUint16(b + 10, true) === 20 && size === 36 + d.getUint16(b + 12, true) * 20, "bad element");
+        for (; q < p + size; q += 20){
           spend(8);
-          var name = d.getUint32(q + 4, true), key = ids && ids[name] || 0, kind = u[q + 15], raw = d.getUint32(q + 8, true), value = d.getUint32(q + 16, true);
+          var space = d.getUint32(q, true), name = d.getUint32(q + 4, true), key = ids[name] || 0, kind = u[q + 15], raw = d.getUint32(q + 8, true), value = d.getUint32(q + 16, true);
           var a = { type: kind, value: value, text: kind === 3 ? text(value) : null };
+          need(d.getUint16(q + 12, true) === 8 && !u[q + 14] && (space === NONE ? !key : key || !main), "bad attribute");
           name = text(name);
-          need(kind !== 3 || raw === NONE || text(raw) === a.text, "an attribute says two things");
-          if (d.getUint32(q, true) === NONE){ need(!el.own.has(name), "an attribute is there twice"); el.own.set(name, a); }
-          else if (!el.byName.has(name)) el.byName.set(name, a);
+          need(raw === NONE && !(main && kind === 3) || kind !== 3 && text(raw) != null || text(raw) === a.text, "an attribute says two things");
+          if (space === NONE){ need(!el.own.has(name), "an attribute is there twice"); el.own.set(name, a); }
+          else if (text(space) != null && !el.byName.has(name)) el.byName.set(name, a);
           if (key){
             need(key > last, "an attribute is there twice, or out of order"); last = key;
             if (ATTR[key]) el.byId.set(ATTR[key], a);
           }
+          if (kind === 3) el.said.push([ATTR[key], a.text]);
         }
         if (stack.length) stack[stack.length - 1].kids.push(el); else top = el;
         stack.push(el);
-      } else if (type === 0x103) need(stack.length && b + 8 <= end && text(d.getUint32(b + 4, true)) === stack.pop().tag, "an element ends in the wrong place");
-      else need(type === 0x100 || type === 0x101 || type === 0x104, "a part of an unknown kind");
-      p = end;
+      } else if (type === 0x104) need(!main && size === 28, "a part out of place");   // loose text
+      else need(type === 0x103 && size === 24 && stack.length && d.getUint32(b, true) === NONE && text(d.getUint32(b + 4, true)) === stack.pop().tag, "an element ends in the wrong place");
     }
-    need(top && !stack.length, "an element never ends");
+    need(top && !stack.length && !opened, "an element never ends");
+    top.texts = texts;
     return top;
   }
   function attr(el, name){ return el && (NUMBERED.has(name) ? el.byId.get(name) : el.byName.get(name)) || null; }
 
   // A few colors that live in Android itself and not in the app.
   var ANDROID = { 0x0106000b: 0xffffffff, 0x0106000c: 0xff000000, 0x0106000d: 0 };
+  var SWAP = "This app can change what its own permissions mean, so this page can’t say what it asks for.";
   function table(u, spend){
-    var d = view(u), p = d.getUint16(2, true), text = null, types = new Map(), count = 0;
-    need(d.getUint16(0, true) === 2 && d.getUint32(4, true) === u.length, "not a resource table");
+    var d = view(u), p = 12, types = new Map(), count = 0;
+    need(d.getUint16(0, true) === 2 && d.getUint16(2, true) === 12 && d.getUint32(4, true) === u.length && d.getUint16(p, true) === 1 && p + d.getUint32(p + 4, true) <= u.length, "not a resource table");
+    spend(d.getUint32(p + 8, true));
+    var text = strings(u, p, false);
     // Copies for a kind of phone few people have: a country, a screen shape, a car, a watch,
     // or an Android that isn't out yet. A name or an icon found only there isn't shown.
     function rare(c){
@@ -203,29 +241,30 @@
       return any(4, 8) || any(12, 14) || any(16, 24) || any(28, 29) || any(30, 36) || any(48, 64) || (u[c + 29] & 15) > 1 && stop > c + 29
         || !u[c + 8] && any(9, 12) || d.getUint16(c + 24, true) > CAP.newest;
     }
-    while (p < u.length){
-      var type = d.getUint16(p, true), size = d.getUint32(p + 4, true), end = p + size;
-      need(size >= 8 && end <= u.length, "a part doesn’t fit");
-      if (type === 1){ need(!text, "two text tables"); text = strings(u, p, spend); }
-      else if (type === 0x200 && size >= 12){
-        var pack = d.getUint32(p + 8, true), q = p + d.getUint16(p + 2, true);
-        while (q < end){
-          var kind = d.getUint16(q, true), len = d.getUint32(q + 4, true);
-          need(len >= 8 && q + len <= end, "a part doesn’t fit");
-          if (kind === 0x201 && len >= 56){
-            need(++count < 50000, "too many resources");
-            var id = (pack << 24 | u[q + 8] << 16) >>> 0, c = q + 20;     // c: which phones this copy is for
-            if (!types.has(id)) types.set(id, []);
-            if (!rare(c)) types.get(id).push({ at: q, end: q + len, base: q + d.getUint16(q + 2, true), flags: u[q + 9], n: d.getUint32(q + 12, true), first: q + d.getUint32(q + 16, true),
-              lang: u[c + 8] ? String.fromCharCode(u[c + 8], u[c + 9]) : "", density: d.getUint16(c + 14, true), sdk: d.getUint16(c + 24, true),
-              night: d.getUint32(c, true) >= 32 && (u[c + 29] & 0x30) === 0x20 });
-          }
-          q += len;
+    for (p += d.getUint32(p + 4, true); p < u.length; p = end){
+      var end = p + d.getUint32(p + 4, true), q = p + d.getUint16(p + 2, true), pack = d.getUint32(p + 8, true);
+      need(d.getUint16(p, true) === 0x200 && end <= u.length && (q === p + 284 || q === p + 288) && pack < 256, "a part doesn’t fit");
+      // Number 1 is Android itself, and a part of this kind gives attributes new numbers.
+      // Together they could turn one permission in the manifest into another.
+      if (pack === 1) refuse(SWAP);
+      while (q < end){
+        var kind = d.getUint16(q, true), head = d.getUint16(q + 2, true), len = d.getUint32(q + 4, true);
+        if (kind === 0x206) refuse(SWAP);
+        need(len >= 8 && head >= 8 && head <= len && q + len <= end && (kind === 1 || kind >= 0x201 && kind <= 0x205), "a part doesn’t fit");
+        if (kind === 0x201){
+          need(++count < 50000, "too many resources");
+          var id = (pack << 24 | u[q + 8] << 16) >>> 0, c = q + 20;     // c: which phones this copy is for
+          var t = { at: q, end: q + len, base: q + head, flags: u[q + 9], n: d.getUint32(q + 12, true), first: q + d.getUint32(q + 16, true),
+            lang: u[c + 8] ? String.fromCharCode(u[c + 8], u[c + 9]) : "", density: d.getUint16(c + 14, true), sdk: d.getUint16(c + 24, true),
+            night: d.getUint32(c, true) >= 32 && (u[c + 29] & 0x30) === 0x20 };
+          need(head === 20 + d.getUint32(c, true) && t.first >= t.base + t.n * (t.flags & 2 ? 2 : 4) && t.first <= t.end, "a part doesn’t fit");
+          if (!types.has(id)) types.set(id, []);
+          if (!rare(c)) types.get(id).push(t);
         }
+        q += len;
       }
-      p = end;
+      need(q === end, "a part doesn’t fit");
     }
-    need(text, "no text table");
     function entry(t, i){
       var o = -1, x;
       if (t.flags & 1){                                              // sparse: sorted pairs of number and place
@@ -287,9 +326,8 @@
     if (!a || depth > 6) return "";
     if (isColor(a)) return fill(a);
     if (a.type !== 3 || !a.text) return "";
-    var u = await extract(z, a.text, CAP.picture);
+    var u = await extract(z, a.text, CAP.picture, spend, z.tick);
     if (!u) return "";
-    spend(20000 + u.length);
     var pic = C.picture(u);
     if (pic) return pic.w <= CAP.side && pic.h <= CAP.side ? '<image width="108" height="108" href="data:' + pic.type + ";base64," + C.base64(u) + '"/>' : "";
     return u[0] === 3 && u[1] === 0 ? shape(z, pick, xml(u, spend), spend, depth) : "";
@@ -330,9 +368,8 @@
       a = solve(a, pick);
       if (isColor(a)) return paint(a);
       if (!a || !/\.xml$/.test(a.text || "")) return null;
-      var u = await extract(z, a.text, CAP.picture), g = u && xml(u, spend), id = "g" + ++serial, stops = "";
+      var u = await extract(z, a.text, CAP.picture, spend, z.tick), g = u && xml(u, spend), id = "g" + ++serial, stops = "";
       if (!g || g.tag !== "gradient") return null;
-      spend(20000);
       var list = g.kids.filter(function (k){ return k.tag === "item"; }).slice(0, 50).map(function (k){ return [num(k, "offset", 0), attr(k, "color")]; });
       if (!list.length) list = [[0, attr(g, "startColor")], [0.5, attr(g, "centerColor")], [1, attr(g, "endColor")]];
       list.forEach(function (s){ var c = solve(s[1], pick); if (isColor(c)) stops += '<stop offset="' + s[0] + '" stop-color="' + paint(c).c + '" stop-opacity="' + paint(c).o + '"/>'; });
@@ -365,21 +402,43 @@
   }
 
   // ---------- What the app says about itself ----------
-  async function open(blob){
+  // Every permission this page explains. A name like these somewhere in the manifest that isn't
+  // a request, a definition, or a guard on a part of the app means the list may be incomplete.
+  var KNOWN = /^(android\.permission\.(health\.)?[A-Z0-9_]+|com\.android\.voicemail\.permission\.ADD_VOICEMAIL|uses-permission.*)$/;
+  var ASKING = ["uses-permission", "uses-permission-sdk-23", "uses-permission-sdk-m"], NAMES = ASKING.concat("permission", "permission-group", "permission-tree");
+  // Powers that aren't permissions: a person turns them on in Settings, for a part of the app
+  // that only Android may start. A device admin was once allowed without that guard.
+  var POWERS = ["BIND_ACCESSIBILITY_SERVICE", "BIND_DEVICE_ADMIN", "BIND_NOTIFICATION_LISTENER_SERVICE", "BIND_VPN_SERVICE", "BIND_INPUT_METHOD"];
+  async function open(blob, tick){
     var spend = budget(), z = await openZip(blob), manifest;
+    z.tick = tick;
     if (!z.byName.has("AndroidManifest.xml")){
       if (z.list.some(function (e){ return /\.apk$/i.test(e.name); })) refuse("This is a bundle with APK files inside. Unzip it, then open those one at a time.");
       refuse("This is a ZIP file, but there’s no Android app in it.");
     }
     if (z.twice.has("AndroidManifest.xml") || z.twice.has("resources.arsc")) refuse("This file describes the app twice, and the two may not agree, so this page won’t guess.");
-    var own, app, sdk, asks = new Map();
+    var own, app, sdk, asks = new Map(), seen = new Set(), complete = true, pick = function (){ return null; };
+    // Android reads some elements wherever they are, and tools only ever write them in one place.
+    function visit(el, parent){
+      need(!/^uses-permission/.test(el.tag) || ASKING.indexOf(el.tag) >= 0, "an unknown kind of permission");
+      need(ASKING.concat("application", "uses-sdk").indexOf(el.tag) < 0 || parent === manifest, "an element in the wrong place");
+      need(!parent || el.tag !== "manifest" && !el.own.has("package") && !el.own.has("split"), "a name in the wrong place");
+      seen.add(el.tag);
+      el.said.forEach(function (x){
+        seen.add(x[1]);
+        if (KNOWN.test(x[1]) && !/permission$/i.test(x[0]) && !(x[0] === "name" && NAMES.indexOf(el.tag) >= 0)) complete = false;
+      });
+      el.kids.forEach(function (k){ visit(k, el); });
+    }
     function all(from, tags){ return from ? from.kids.filter(function (k){ return tags.indexOf(k.tag) >= 0; }) : []; }
     try {
-      manifest = xml(await extract(z, "AndroidManifest.xml", CAP.manifest), spend);
+      manifest = xml(await extract(z, "AndroidManifest.xml", CAP.manifest, spend, tick), spend, true);
+      visit(manifest, null);
+      if (manifest.texts.some(function (t){ return KNOWN.test(t) && !seen.has(t); })) complete = false;
       own = manifest.own; app = all(manifest, ["application"]); sdk = all(manifest, ["uses-sdk"]);
       need(manifest.tag === "manifest" && app.length <= 1 && sdk.length <= 1, "not a manifest");
       need((own.get("package") || {}).text && (!own.has("split") || own.get("split").type === 3), "no name");
-      all(manifest, ["uses-permission", "uses-permission-sdk-23", "uses-permission-sdk-m"]).forEach(function (k){
+      all(manifest, ASKING).forEach(function (k){
         var name = clean((attr(k, "name") || {}).text), max = attr(k, "maxSdkVersion");
         need(name, "a permission without a name");
         // Android takes only a whole number above 0 as a limit, and each line counts by itself.
@@ -388,12 +447,25 @@
       });
     } catch (e){
       if (e.name === "NotReadableError") throw e;
-      refuse("The part that describes this app is damaged, so this page can’t read it.");
+      refuse("The part that describes this app is damaged or built in an unusual way, so this page can’t read it.");
     }
     app = app[0]; sdk = sdk[0];
-    var pick = function (){ return null; };
-    try { var res = await extract(z, "resources.arsc", CAP.table); if (res) pick = table(res, spend); }
-    catch (e){ /* the name and icon are then missing; everything else is in the manifest */ }
+    try { var res = await extract(z, "resources.arsc", CAP.table, function (){ /* its size has a limit of its own */ }, tick); if (res) pick = table(res, spend); }
+    catch (e){
+      if (e.name === "NotReadableError" || e.say) throw e;
+      refuse("The part that holds this app’s name and pictures is damaged or built in an unusual way, so this page can’t read it.");
+    }
+
+    // What guards a part of the app, if it isn't said there, is what guards the whole app.
+    var powers = new Set();
+    (function look(el, all){
+      var a = attr(el, "permission"), guard = a ? string(a, pick) : all, name = guard.replace(/^android\.permission\./, "");
+      if (el.tag === "service" || el.tag === "receiver"){
+        if (name !== guard && POWERS.indexOf(name) >= 0) powers.add(name);
+        if (el.kids.some(function (k){ return string(attr(k, "name"), pick) === "android.app.device_admin"; })) powers.add("BIND_DEVICE_ADMIN");
+      }
+      el.kids.forEach(function (k){ look(k, el === app ? guard : all); });
+    })(app || { byId: new Map(), kids: [] }, "");
 
     function say(a, max){ try { return clean(string(a, pick), max); } catch (e){ return ""; } }
     function level(name){ var a = solve(attr(sdk, name), pick); return a && a.type === 3 ? clean(a.text, 40) : number(a) || 1; }
@@ -411,7 +483,7 @@
       pieces: string(attr(manifest, "requiredSplitTypes"), pick) !== "" || !!(attr(manifest, "isSplitRequired") || {}).value
         || all(app, ["meta-data"]).some(function (k){ return say(attr(k, "name")) === "com.android.vending.splits.required" && !!(attr(k, "value") || {}).value; }),
       minSdk: level("minSdkVersion"), targetSdk: level(attr(sdk, "targetSdkVersion") ? "targetSdkVersion" : "minSdkVersion"),
-      permissions: Array.from(asks, function (x){ return { name: x[0], maxSdk: x[1] }; })
+      permissions: Array.from(asks, function (x){ return { name: x[0], maxSdk: x[1] }; }), powers: Array.from(powers), complete: complete
     };
   }
 
@@ -422,8 +494,10 @@
   // Other things known to sit in that block: Google's own records, and a source stamp.
   var PADDING = 0x42726577, EXPECTED = [0x504b4453, 0x2146444e, 0x2b09189e, 0x6dff800d];
   // [hash, padded the PSS way]. The first byte of the number says which kind of key it needs.
-  var ALGORITHM = { 0x0101: ["SHA-256", true], 0x0102: ["SHA-512", true], 0x0103: ["SHA-256"], 0x0104: ["SHA-512"], 0x0201: ["SHA-256"], 0x0202: ["SHA-512"], 0x0301: ["SHA-256"] };
-  var KEY = { 1: "1.2.840.113549.1.1.1", 2: "1.2.840.10045.2.1", 3: "1.2.840.10040.4.1" };
+  // The last three sign a hash this page doesn't compute, made for checking an app while it runs.
+  // They always come beside another, so the signature itself is checked, and the hash is not.
+  var ALGORITHM = { 0x0421: ["SHA-256"], 0x0423: ["SHA-256"], 0x0425: ["SHA-256"], 0x0101: ["SHA-256", true], 0x0102: ["SHA-512", true], 0x0103: ["SHA-256"], 0x0104: ["SHA-512"], 0x0201: ["SHA-256"], 0x0202: ["SHA-512"], 0x0301: ["SHA-256"] };
+  var KEY = { 1: "1.2.840.113549.1.1.1", 2: "1.2.840.10045.2.1", 3: "1.2.840.10040.4.1" }, VERITY = { 0x0421: 1, 0x0423: 2, 0x0425: 3 };
   // Notes a signer leaves so that nobody can cut out the newer signature: v2 says there was
   // a v3, and v3 says there was a v3.1.
   var V3_STRIPPED = 0xbeeff00d, V31_STRIPPED = 0x559f8b02;
@@ -457,7 +531,7 @@
 
   // `from` on a signer is the first Android that goes by it. They differ after a key was replaced.
   async function signature(app, tick){
-    var z = app.zip, out = { state: "unsigned", schemes: [], signers: [], loose: false, old: false }, sums = {}, checks = [], ids = new Set(), v3 = false, v31 = false;
+    var z = app.zip, out = { state: "unsigned", schemes: [], signers: [], loose: false, old: false }, sums = {}, checks = [], ids = new Map(), v3 = false, v31 = false, ranges = { "v3": [], "v3.1": [] };
     tick = tick || function (){ /* nobody is watching */ };
     function add(cert, from){
       var known = out.signers.find(function (s){ return s.fingerprint === cert.fingerprint; });
@@ -475,17 +549,20 @@
         need(p + 12 <= b.length, "bad signing block");
         var len = d.getUint32(p, true), id = d.getUint32(p + 8, true), scheme = SCHEME[id], value = b.subarray(p + 12, p + 8 + len);
         need(d.getUint32(p + 4, true) === 0 && len >= 4 && p + 8 + len <= b.length, "bad signing block");
+        p += 8 + len;
         if (scheme){
-          need(!ids.has(id), "bad signing block"); ids.add(id); out.schemes.push(scheme);
+          if (ids.has(id)){ need(same(ids.get(id), value), "bad signing block"); continue; }   // WhatsApp has an exact copy of one
+          ids.set(id, value); out.schemes.push(scheme);
           var signers = items(item(value, 0));
+          if (item(value, 0).length + 4 !== value.length) out.loose = true;
           need(signers.length && signers.length <= CAP.signers, "bad signing block");
           for (var s of signers) checks.push(await checkBlock(s, scheme, at));
-        } else if (id === PADDING ? value.some(Boolean) : EXPECTED.indexOf(id) < 0) out.loose = true;
-        p += 8 + len;
+        } else if (id === PADDING ? value.some(Boolean) : EXPECTED.indexOf(id) < 0 || value.length > CAP.beside) out.loose = true;
       }
     }
     if (ids.size){
-      if (v3 && !ids.has(0xf05368c0) || v31 && !ids.has(0x1b93ad61)) checks.push(false);
+      if ((v3 || ids.has(0x1b93ad61)) && !ids.has(0xf05368c0) || v31 && !ids.has(0x1b93ad61)) checks.push(false);
+      if (ids.has(0xf05368c0) && !everyPhone()) checks.push(false);
       if (z.dirEnd !== z.end) checks.push(null);
       if (made.length && app.minSdk < 24) out.schemes.push("v1 (not checked)");   // only phones older than Android 7 use it
     } else if (made.length){
@@ -498,13 +575,31 @@
     if (checks.length) out.state = checks.indexOf(false) >= 0 ? "changed" : checks.indexOf(null) >= 0 ? "unchecked" : "unchanged";
     return out;
 
+    // From Android 9 on, a phone must find exactly one signer meant for it, or it refuses the
+    // app. Android 13 looks in v3.1 first; older ones don't know it.
+    function everyPhone(){
+      var sdk = Math.max(28, typeof app.minSdk === "number" ? app.minSdk : CAP.newest), all = [], fit;
+      for (var kind of ["v3", "v3.1"]){
+        var list = ranges[kind].map(function (r){ return [kind === "v3" ? r[0] : Math.max(33, r[0]), r[1]]; }).filter(function (r){ return r[0] <= r[1]; }).sort(function (a, b){ return a[0] - b[0]; });
+        if (list.some(function (r, i){ return i && r[0] <= list[i - 1][1]; })) return false;
+        all = all.concat(list);
+      }
+      while (sdk <= 0x7fffffff){
+        fit = all.find(function (r){ return r[0] <= sdk && sdk <= r[1]; });
+        if (!fit) return false;
+        sdk = fit[1] + 1;
+      }
+      return true;
+    }
+
     async function checkBlock(s, scheme, at){                        // -> true, false, or null (can't be checked here)
-      var signed = item(s, 0), q = 4 + signed.length, r = 0, from = 0, result = null;
+      var signed = item(s, 0), q = 4 + signed.length, r = 0, from = 0, result = null, sure = true;
       var digests = items(item(signed, 0)).map(pair); r += 4 + item(signed, 0).length;
       var certs = items(item(signed, r)); r += 4 + item(signed, r).length;
       need(certs.length, "bad signing block");
       if (scheme !== "v2"){
         if (!same(signed.subarray(r, r + 8), s.subarray(q, q + 8))) return false;
+        ranges[scheme].push([view(s).getUint32(q, true), view(s).getUint32(q + 4, true)]);
         from = Math.max(view(s).getUint32(q, true), scheme === "v3" ? 28 : 33); q += 8; r += 8;
       }
       if (r + 4 <= signed.length) items(item(signed, r)).map(pair).forEach(function (x){
@@ -514,26 +609,29 @@
       var sigs = items(item(s, q)).map(pair); q += 4 + item(s, q).length;
       var key = item(s, q), cert = await C.certificate(certs[0]), type = C.oid(C.kids(C.kids(C.der(key))[0])[0]), want = new Map(digests);
       add(cert, from);
+      if (q + 4 + key.length !== s.length) out.loose = true;
       if (!same(cert.key, key)) return false;
       if (want.size !== digests.length || sigs.map(function (g){ return g[0]; }).join() !== digests.map(function (g){ return g[0]; }).join()) return false;   // the two lists must match
       for (var g of sigs){
         var how = ALGORITHM[g[0]];
-        if (!how) continue;
-        if (KEY[g[0] >> 8] !== type) return false;
+        if (!how){ sure = false; continue; }                         // Android may know this kind, and may go by it
+        if (KEY[VERITY[g[0]] || g[0] >> 8] !== type) return false;
+        if (item(g[1], 0).length + 4 !== g[1].length) out.loose = true;
         var ok = await C.verify(key, how[0], item(g[1], 0), signed, how[1]);
-        if (ok === null) continue;
+        if (ok === null){ sure = false; continue; }
         if (!ok) return false;
+        if (VERITY[g[0]]) continue;
         if (!sums[how[0]]) sums[how[0]] = await contents(z, at, how[0], tick);
         if (!same(item(want.get(g[0]), 0), sums[how[0]])) return false;
         result = true;
       }
-      return result;
+      return sure ? result : null;
     }
 
     // v1. The signature covers a list, the list holds a hash of every file, and so every file
     // has to be unpacked and hashed.
     async function checkV1(){
-      var list = z.byName.get("META-INF/MANIFEST.MF"), work = 0, far = 0, covers = [], pairs = 0, spans = [], seen = new Set();
+      var list = z.byName.get("META-INF/MANIFEST.MF"), work = 0, far = 0, covers = [], used = new Set(), spans = [], seen = new Set();
       // Called between any two steps: Clear stops the work here, and so does too much of it.
       function alive(n){ work += n || 0; need(work < CAP.unpacked, "the app unpacks past the limit"); tick(far); }
       async function get(e){ var u = await unpack(z, e, CAP.v1, alive); alive(u.length + e.packed); return u; }
@@ -547,7 +645,7 @@
         var sf = "META-INF/" + e.name.slice(9, e.name.lastIndexOf(".")).toUpperCase() + ".SF";
         sf = z.list.find(function (x){ return x.name.toUpperCase() === sf; });
         if (!sf){ out.loose = true; continue; }                      // half a signature: Android skips it
-        pairs++;
+        used.add(e).add(sf);
         var p7 = C.pkcs7(await get(e)); sf = await get(sf);
         need(p7.signers.length, "nobody signed it");
         var says = sections(sf), h = strongest(says.main, "-digest-manifest"), fine = true;
@@ -574,16 +672,19 @@
         }
         checks.push(fine);
       }
-      if (!pairs) checks.push(false);
+      if (!used.size) checks.push(false);
       if (checks.indexOf(true) < 0 || checks.indexOf(false) >= 0) return;
       for (e of z.list){
         let name = e.name, line = listed.map.get(name), meta = /^META-INF\//.test(name), r;
         try { r = await place(z, e); } catch (err){ if (err.name === "NotReadableError") throw err; checks.push(false); return; }
         alive(); seen.add(name); spans.push([e.at, r[1], e]);
+        // Tools leave a few bytes around each file, for dates and to line things up.
+        var from = e.at + 30 + name.length, extra = r[0] - from;
+        if (e.comment || e.beside > CAP.extra || extra > CAP.extra && (await read(z.blob, from, extra)).filter(Boolean).length > CAP.extra) out.loose = true;
         if (/\/$/.test(name)){ if (e.size || e.packed > 2) out.loose = true; continue; }   // a folder; packing nothing takes 2 bytes
         if (!meta && !(line && covers.every(function (c){ return c.has(name); }))){ checks.push(false); return; }   // added after signing
         if (!line){
-          if (!/^META-INF\/([^/]+\.(SF|RSA|DSA|EC)|MANIFEST\.MF)$/i.test(name)) out.loose = true;
+          if (!used.has(e) && name !== "META-INF/MANIFEST.MF") out.loose = true;
           continue;
         }
         var sum = strongest(line.set, "-digest"), hash = sum && C.hasher(sum.kind), parts = [], got = 0, crc = -1;

@@ -217,8 +217,18 @@
     ["Notifications", "Send you notifications", ["POST_NOTIFICATIONS"]],
     ["Phone settings", "Change system settings", ["WRITE_SETTINGS"]]
   ];
-  function permissions(list, piece){
-    var box = section("What it can ask for"), shown = new Map(), rest = list.slice();
+  // Bigger powers that aren't permissions. A person turns each one on in Android's settings.
+  var POWERS = {
+    BIND_ACCESSIBILITY_SERVICE: ["Accessibility", "See your screen and tap for you, if you turn it on"],
+    BIND_DEVICE_ADMIN: ["Device admin", "Lock or erase the phone, if you turn it on"],
+    BIND_NOTIFICATION_LISTENER_SERVICE: ["Read notifications", "Read every notification, if you turn it on"],
+    BIND_VPN_SERVICE: ["VPN", "Send all your internet traffic through itself, if you turn it on"],
+    BIND_INPUT_METHOD: ["Keyboard", "See what you type with it, if you turn it on"]
+  };
+  function permissions(f){
+    var box = section("What it can ask for"), shown = new Map(), list = f.permissions, rest = list.slice();
+    if (!f.complete) box.appendChild(note("This file names permissions in a place this page doesn’t know, so this list may not be complete."));
+    f.powers.forEach(function(p){ box.appendChild(ask(POWERS[p][0], POWERS[p][1])); });
     ASKS.forEach(function(a){
       var mine = rest.filter(function(p){
         var name = p.name.replace(/^android\.permission\./, "");
@@ -232,10 +242,10 @@
       shown.set(a[0], last);
       rest = rest.filter(function(p){ return mine.indexOf(p) < 0; });
     });
-    if (!list.length) box.appendChild(note(piece ? "This piece doesn’t list anything. Look in the main one." : "This app doesn’t list anything."));
+    if (!list.length && !f.powers.length) box.appendChild(note(f.piece ? "This page found no requests in this piece. Look in the main one." : "This page found no requests in this file."));
     if (rest.length){
       var more = el("details", "fx-more"), names = el("ul", "fx-list");
-      more.appendChild(el("summary", "", shown.size ? "Plus " + rest.length + " more, listed by name." : rest.length + ", listed by name."));
+      more.appendChild(el("summary", "", shown.size || f.powers.length ? "Plus " + rest.length + " more, listed by name." : rest.length + ", listed by name."));
       rest.slice(0, 2000).forEach(function(p){ names.appendChild(el("li", "", p.name)); });
       if (rest.length > 2000) names.appendChild(el("li", "", "And " + (rest.length - 2000) + " more, not shown here."));
       more.appendChild(names); box.appendChild(more);
@@ -248,7 +258,7 @@
     signed.id = "signedBy"; signed.appendChild(note("Checking…"));
     dataView.textContent = "";
     dataView.append(summary(f, ver + (f.piece ? "One piece of an Android app" : "Android app")), grid);
-    grid.appendChild(permissions(f.permissions, f.piece));
+    grid.appendChild(permissions(f));
     grid.append(signed, section("App",
       kv("Package", f.id),
       kv("Version", ver === "Version " + f.version + " · " ? "" : f.version),
@@ -288,7 +298,8 @@
       icon: "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="#fde68a"/><path d="M32 54V30" stroke="#15803d" stroke-width="5" stroke-linecap="round"/><path d="M32 40c-12 0-16-7-16-15 10 0 16 5 16 15zM32 32c0-10 6-17 17-17 0 11-6 17-17 17z" fill="#22c55e"/></svg>'),
       size: 8412160, files: 412, unpacked: 15231044, name: "Garden Diary", id: "example.garden.diary", version: "1.4", piece: "", pieces: false, minSdk: 26,
       permissions: ["CAMERA", "READ_MEDIA_IMAGES", "ACCESS_COARSE_LOCATION", "POST_NOTIFICATIONS", "INTERNET", "ACCESS_NETWORK_STATE", "VIBRATE"]
-        .map(function(p){ return { name: "android.permission." + p, maxSdk: null }; })
+        .map(function(p){ return { name: "android.permission." + p, maxSdk: null }; }),
+      powers: [], complete: true
     },
     signature: { state: "unchanged", schemes: ["v2", "v3"], loose: false, signers: [{ name: "Example Garden Club", fingerprint: "0123456789abcdef".repeat(4) }] }
   };
@@ -336,7 +347,7 @@
     syncLinkName(file.name);
     startView(file.name || "");
     if (!canRead()){ notice("This browser is too old", "It can’t unpack this kind of file. Update it, or try another browser."); return; }
-    try { facts = await APKCORE.open(file); }
+    try { facts = await APKCORE.open(file, function(){ if (mine !== turn) throw new Error("stale"); }); }
     catch (e){
       if (mine === turn) notice("Can’t show this file", e.say || (e.name === "NotReadableError" ? "The file was moved or changed. Choose it again." : "Part of this file is damaged, so this page can’t read it."));
       return;
@@ -572,27 +583,21 @@
       var fvhSub = doc.querySelector(".empty-sub");           // "Receiving …" while the hand-off is pending
       if (fvhSub && fvhName){
         var fvhSubPrev = fvhSub.textContent;
-        fvhSub.textContent = "Receiving “\u2068" + fvhName + "\u2069”…";
+        fvhSub.textContent = "Receiving a file…";                // not its name, which is a stranger's words
         setTimeout(function(){ fvhSub.textContent = fvhSubPrev; }, 10000);
       }
     }
   }
 
   // A bookmarked or shared link can carry the name of the file last viewed
-  // (#name=, set by syncLinkName above). No content is ever recoverable
-  // from a name alone -- this only labels the empty state, and it never
-  // fetches or renders anything on the strength of it. Skipped when an
-  // #fvh hand-off is already customizing the same element.
+  // (#name=, set by syncLinkName above). The empty page says only that there
+  // was a file: the name is whatever a stranger typed, so it is never shown.
+  // Skipped when an #fvh hand-off is already customizing the same element.
   if (fvhName == null && !currentName){
-    var linkName = fromLink("name");
-    if (linkName){
+    if (fromLink("name")){
       var lastSub = doc.querySelector(".empty-sub");
       if (lastSub){
-        // Display-only, and it must stay that way: this string is read
-        // straight from the URL, so it is exactly as stranger-controlled as
-        // fvhName above. No fact is asserted about whether anyone actually
-        // viewed it -- only that the link names it.
-        lastSub.textContent = "This link was shared for “⁨" + linkName + "⁩”.";
+        lastSub.textContent = "This link was shared for a file. The file isn’t in the link, so open your own copy.";
       }
     }
   }
